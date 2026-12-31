@@ -1,0 +1,716 @@
+/// AMQP / AMQPS URI parser & formatter (RFC 3986 / RabbitMQ URI Specification)
+/// plus SASL authentication payload encoders (`PLAIN`, `AMQPLAIN`, `RABBIT-CR-DEMO`).
+namespace amqp_wire
+
+/// AMQP connection scheme (`amqp://` or `amqps://`).
+@derive(Copy, Eq, Show)
+pub enum AmqpScheme {
+    Amqp
+    Amqps
+}
+
+/// Default TCP port for `s` (`5672` for `Amqp`, `5671` for `Amqps`).
+@inline(always)
+pub fn AmqpScheme.default_port(s: AmqpScheme) -> u16 {
+    match s {
+        .Amqp => DEFAULT_AMQP_PORT,
+        .Amqps => DEFAULT_AMQPS_PORT,
+    }
+}
+
+/// Canonical lowercase scheme string (`"amqp"` or `"amqps"`).
+@inline(always)
+pub fn AmqpScheme.as_str(s: AmqpScheme) -> str {
+    match s {
+        .Amqp => "amqp",
+        .Amqps => "amqps",
+    }
+}
+
+/// SASL authentication mechanisms supported by RabbitMQ.
+@derive(Copy, Eq, Show)
+pub enum SaslMechanism {
+    AmqPlain
+    Anonymous
+    External
+    Plain
+    RabbitCrDemo
+}
+
+/// Wire name of a `SaslMechanism`.
+pub fn SaslMechanism.name(m: SaslMechanism) -> str {
+    match m {
+        .AmqPlain => "AMQPLAIN",
+        .Anonymous => "ANONYMOUS",
+        .External => "EXTERNAL",
+        .Plain => "PLAIN",
+        .RabbitCrDemo => "RABBIT-CR-DEMO",
+    }
+}
+
+/// Parse a SASL mechanism name case-insensitively without echoing malformed credentials.
+pub fn SaslMechanism.parse(s: str) -> SaslMechanism fails { AmqpError } {
+    let raw: [u8] = s
+    if std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), "amqplain") {
+        return .AmqPlain
+    }
+    if std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), "anonymous") {
+        return .Anonymous
+    }
+    if std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), "external") {
+        return .External
+    }
+    if std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), "plain") {
+        return .Plain
+    }
+    if std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), "rabbit-cr-demo") {
+        return .RabbitCrDemo
+    }
+    fail .InvalidUri { reason: "invalid SASL mechanism" }
+}
+
+/// Decoded credentials from an AMQP URI authority.
+@derive(Eq)
+pub struct AmqpUserInfo {
+    pub username: str
+    pub password: str
+}
+
+/// Default RabbitMQ credentials (`guest` / `guest`).
+pub fn AmqpUserInfo.default() -> AmqpUserInfo {
+    AmqpUserInfo { username: "guest", password: "guest" }
+}
+
+/// Parsed AMQP URI query parameters.
+@derive(Copy, Eq, Show)
+pub struct AmqpQuery {
+    pub frame_max: Option<u32>
+    pub channel_max: Option<u16>
+    pub heartbeat: Option<u16>
+    /// Connection timeout in milliseconds (`0` normalizes to `.None`).
+    pub connection_timeout: Option<u64>
+    pub auth_mechanism: Option<SaslMechanism>
+}
+
+/// Default empty AMQP URI query parameters.
+pub fn AmqpQuery.default() -> AmqpQuery {
+    AmqpQuery {
+        frame_max: .None,
+        channel_max: .None,
+        heartbeat: .None,
+        connection_timeout: .None,
+        auth_mechanism: .None,
+    }
+}
+
+/// Parsed AMQP / AMQPS URI (`amqp[s]://[user[:pass]@]host[:port][/vhost][?query]`).
+@derive(Eq)
+pub struct AmqpUri {
+    pub scheme: AmqpScheme
+    pub userinfo: AmqpUserInfo
+    pub host: str
+    pub port: u16
+    pub vhost: str
+    pub query: AmqpQuery
+}
+
+/// Default RabbitMQ URI (`amqp://guest:guest@localhost:5672/%2F`).
+pub fn AmqpUri.default() -> AmqpUri {
+    AmqpUri {
+        scheme: .Amqp,
+        userinfo: AmqpUserInfo.default(),
+        host: "localhost",
+        port: DEFAULT_AMQP_PORT,
+        vhost: "/",
+        query: AmqpQuery.default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal URI helpers (percent-decoding, encoding, IPv6/host validation)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+@inline(always)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(always)
+priv fn is_host_unreserved(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+priv fn percent_decode_bytes(raw: [u8]) -> str fails { AmqpError } {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 37u8 { // '%'
+            if i + 2u64 >= n {
+                fail .InvalidUri { reason: "incomplete percent-encoding" }
+            }
+            let hi: i32 = hex_val(raw[i + 1u64])
+            let lo: i32 = hex_val(raw[i + 2u64])
+            if hi < 0i32 || lo < 0i32 {
+                fail .InvalidUri { reason: "invalid percent-encoding hex digits" }
+            }
+            out.push_byte(((hi << 4i32) | lo).to_u8())
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => fail .InvalidUri { reason: "invalid UTF-8 in URI component" },
+    }
+}
+
+priv fn push_percent_encoded(s: str, keep_host_unreserved: bool, mut out: std.bytes.Bytes) {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        let keep: bool = if keep_host_unreserved {
+            is_host_unreserved(b)
+        } else {
+            is_ascii_alnum(b)
+        }
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        }
+        i += 1u64
+    }
+}
+
+priv fn clean_uri_bytes(input: str) -> Vec<u8> {
+    let raw: [u8] = input
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && raw[start] <= 32u8 {
+        start += 1u64
+    }
+    while end > start && raw[end - 1u64] <= 32u8 {
+        end -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw[i]
+        if b != 9u8 && b != 10u8 && b != 13u8 {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_scheme_sep(b: [u8]) -> Option<u64> {
+    let n: u64 = b.len()
+    if n < 3u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if b[i] == 58u8 && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 { // "://"
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_u64_strict(raw: [u8]) -> u64 fails { AmqpError } {
+    if raw.len() == 0u64 {
+        fail .InvalidUri { reason: "empty integer parameter" }
+    }
+    let s: str = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUri { reason: "invalid integer parameter" },
+    }
+    // Reject '+' / '-' signs
+    if raw[0u64] < 48u8 || raw[0u64] > 57u8 {
+        fail .InvalidUri { reason: "invalid integer parameter" }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .InvalidUri { reason: "invalid integer parameter" },
+    }
+}
+
+priv fn parse_u16_strict(raw: [u8]) -> u16 fails { AmqpError } {
+    let v: u64 = parse_u64_strict(raw)?
+    if v > 65535u64 {
+        fail .InvalidUri { reason: "u16 parameter out of range" }
+    }
+    v.to_u16()
+}
+
+priv fn parse_u32_strict(raw: [u8]) -> u32 fails { AmqpError } {
+    let v: u64 = parse_u64_strict(raw)?
+    if v > 0xFFFF_FFFFu64 {
+        fail .InvalidUri { reason: "u32 parameter out of range" }
+    }
+    v.to_u32()
+}
+
+/// Validate an IPv6 address literal (no brackets) per RFC 4291 / RFC 3986.
+priv fn is_valid_ipv6(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < 2u64 {
+        return false
+    }
+    let groups: u32 = 0u32
+    let double_colon: bool = false
+    let i: u64 = 0u64
+    if raw[0u64] == 58u8 {
+        if raw[1u64] != 58u8 {
+            return false
+        }
+        double_colon = true
+        i = 2u64
+        if i == n {
+            return true
+        }
+    }
+    while i < n {
+        if groups > 0u32 {
+            if raw[i] != 58u8 {
+                return false
+            }
+            i += 1u64
+            if i == n {
+                return false
+            }
+            if raw[i] == 58u8 {
+                if double_colon {
+                    return false
+                }
+                double_colon = true
+                i += 1u64
+                if i == n {
+                    return groups <= 7u32
+                }
+            }
+        }
+        // Check embedded IPv4 tail (contains '.')
+        let seg_start: u64 = i
+        let has_dot: bool = false
+        while i < n && raw[i] != 58u8 {
+            if raw[i] == 46u8 {
+                has_dot = true
+            }
+            i += 1u64
+        }
+        if has_dot {
+            if i != n {
+                return false
+            }
+            if !is_valid_ipv4(raw[seg_start..n]) {
+                return false
+            }
+            groups += 2u32
+            break
+        }
+        let seg_len: u64 = i - seg_start
+        if seg_len == 0u64 || seg_len > 4u64 {
+            return false
+        }
+        let j: u64 = seg_start
+        while j < i {
+            if hex_val(raw[j]) < 0i32 {
+                return false
+            }
+            j += 1u64
+        }
+        groups += 1u32
+        if groups > 8u32 {
+            return false
+        }
+    }
+    if double_colon {
+        groups <= 7u32
+    } else {
+        groups == 8u32
+    }
+}
+
+priv fn is_valid_ipv4(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let octets: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if octets > 0u32 {
+            if raw[i] != 46u8 {
+                return false
+            }
+            i += 1u64
+            if i >= n {
+                return false
+            }
+        }
+        let start: u64 = i
+        let val: u32 = 0u32
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            val = val * 10u32 + (raw[i] - 48u8).to_u32()
+            if val > 255u32 {
+                return false
+            }
+            i += 1u64
+        }
+        let dlen: u64 = i - start
+        if dlen == 0u64 || dlen > 3u64 {
+            return false
+        }
+        if dlen > 1u64 && raw[start] == 48u8 {
+            return false
+        }
+        octets += 1u32
+        if octets > 4u32 {
+            return false
+        }
+    }
+    octets == 4u32
+}
+
+priv fn validate_domain_raw(raw: [u8]) fails { AmqpError } {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        // Reject forbidden host characters (whitespace, control chars, brackets, etc.)
+        if b <= 32u8 || b == 35u8 || b == 47u8 || b == 58u8 || b == 60u8 || b == 62u8
+            || b == 63u8 || b == 64u8 || b == 91u8 || b == 92u8 || b == 93u8 || b == 94u8
+            || b == 124u8
+        {
+            fail .InvalidUri { reason: "invalid character in host" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_query_params(raw_q: [u8]) -> AmqpQuery fails { AmqpError } {
+    let q: AmqpQuery = AmqpQuery.default()
+    let n: u64 = raw_q.len()
+    let i: u64 = 0u64
+    while i < n {
+        let seg_start: u64 = i
+        while i < n && raw_q[i] != 38u8 { // '&'
+            i += 1u64
+        }
+        let seg: [u8] = raw_q[seg_start..i]
+        if i < n && raw_q[i] == 38u8 {
+            i += 1u64
+        }
+        if seg.len() == 0u64 {
+            continue
+        }
+        let eq_pos: Option<u64> = std.bytes.find_byte_opt(seg, 61u8) // '='
+        let key_raw: [u8] = match eq_pos {
+            .Some(pos) => seg[0u64..pos],
+            .None => seg,
+        }
+        let val_raw: [u8] = match eq_pos {
+            .Some(pos) => seg[pos + 1u64..seg.len()],
+            .None => seg[0u64..0u64],
+        }
+        let key: str = percent_decode_bytes(key_raw)?
+        if key == "frame_max" && q.frame_max.is_none() {
+            let val_s: str = percent_decode_bytes(val_raw)?
+            q.frame_max = .Some(parse_u32_strict(val_s)?)
+        } else if key == "channel_max" && q.channel_max.is_none() {
+            let val_s: str = percent_decode_bytes(val_raw)?
+            q.channel_max = .Some(parse_u16_strict(val_s)?)
+        } else if key == "heartbeat" && q.heartbeat.is_none() {
+            let val_s: str = percent_decode_bytes(val_raw)?
+            q.heartbeat = .Some(parse_u16_strict(val_s)?)
+        } else if key == "connection_timeout" && q.connection_timeout.is_none() {
+            let val_s: str = percent_decode_bytes(val_raw)?
+            let ms: u64 = parse_u64_strict(val_s)?
+            if ms != 0u64 {
+                q.connection_timeout = .Some(ms)
+            }
+        } else if key == "auth_mechanism" && q.auth_mechanism.is_none() {
+            let val_s: str = percent_decode_bytes(val_raw)?
+            q.auth_mechanism = .Some(SaslMechanism.parse(val_s)?)
+        }
+    }
+    q
+}
+
+/// Parse an AMQP or AMQPS URI according to the RabbitMQ URI specification.
+///
+/// Error messages never echo credentials from the input.
+pub fn parse_uri(input: str) -> AmqpUri fails { AmqpError } {
+    let cleaned_vec: Vec<u8> = clean_uri_bytes(input)
+    let cleaned: [u8] = cleaned_vec.view_of()
+    let sep_pos: u64 = match find_scheme_sep(cleaned) {
+        .Some(pos) => pos,
+        .None => fail .InvalidUri { reason: "AMQP URI must include :// after its scheme" },
+    }
+    let raw_scheme: [u8] = cleaned[0u64..sep_pos]
+    let scheme: AmqpScheme = if std.bytes.eq_ignore_ascii_case(raw_scheme, 0u64, raw_scheme.len(), "amqp") {
+        .Amqp
+    } else if std.bytes.eq_ignore_ascii_case(raw_scheme, 0u64, raw_scheme.len(), "amqps") {
+        .Amqps
+    } else {
+        fail .InvalidUri { reason: "invalid AMQP scheme" }
+    }
+
+    let after_scheme: [u8] = cleaned[sep_pos + 3u64..cleaned.len()]
+
+    // Fragments are forbidden anywhere after scheme://
+    if std.bytes.find_byte_opt(after_scheme, 35u8).is_some() { // '#'
+        fail .InvalidUri { reason: "AMQP URI fragments are not supported" }
+    }
+
+    // Split authority from path/query at first '/' or '?'
+    let auth_end: u64 = after_scheme.len()
+    let ai: u64 = 0u64
+    while ai < after_scheme.len() {
+        let ch: u8 = after_scheme[ai]
+        if ch == 47u8 || ch == 63u8 { // '/' or '?'
+            auth_end = ai
+            break
+        }
+        ai += 1u64
+    }
+    let authority: [u8] = after_scheme[0u64..auth_end]
+    let rest: [u8] = after_scheme[auth_end..after_scheme.len()]
+
+    // Split userinfo@host_port using the LAST '@'
+    let last_at: Option<u64> = .None
+    let ui: u64 = 0u64
+    while ui < authority.len() {
+        if authority[ui] == 64u8 { // '@'
+            last_at = .Some(ui)
+        }
+        ui += 1u64
+    }
+
+    let username: str = "guest"
+    let password: str = "guest"
+    let host_port: [u8] = authority
+    if last_at is .Some(at_pos) {
+        let userinfo_raw: [u8] = authority[0u64..at_pos]
+        host_port = authority[at_pos + 1u64..authority.len()]
+        match std.bytes.find_byte_opt(userinfo_raw, 58u8) { // ':'
+            .Some(colon_pos) => {
+                username = percent_decode_bytes(userinfo_raw[0u64..colon_pos])?
+                password = percent_decode_bytes(userinfo_raw[colon_pos + 1u64..userinfo_raw.len()])?
+            },
+            .None => {
+                username = percent_decode_bytes(userinfo_raw)?
+            },
+        }
+    }
+
+    // Backslash in host_port is forbidden (matches RabbitMQ / amq-protocol-uri)
+    if std.bytes.find_byte_opt(host_port, 92u8).is_some() { // '\\'
+        fail .InvalidUri { reason: "AMQP host and port must not contain a backslash" }
+    }
+
+    let host: str = "localhost"
+    let port: u16 = scheme.default_port()
+
+    if host_port.len() > 0u64 {
+        if host_port[0u64] == 91u8 { // '[' IPv6 literal
+            let close_pos: u64 = match std.bytes.find_byte_opt(host_port, 93u8) { // ']'
+                .Some(p) => p,
+                .None => fail .InvalidUri { reason: "unclosed IPv6 host bracket" },
+            }
+            let ipv6_raw: [u8] = host_port[1u64..close_pos]
+            if !is_valid_ipv6(ipv6_raw) {
+                fail .InvalidUri { reason: "invalid IPv6 address" }
+            }
+            host = std.text.from_utf8_slice(ipv6_raw) catch {
+                std.Malformed { .. } => fail .InvalidUri { reason: "invalid IPv6 address" },
+            }
+            let after_bracket: [u8] = host_port[close_pos + 1u64..host_port.len()]
+            if after_bracket.len() > 0u64 {
+                if after_bracket[0u64] != 58u8 { // ':'
+                    fail .InvalidUri { reason: "unexpected characters after IPv6 host" }
+                }
+                let port_raw: [u8] = after_bracket[1u64..after_bracket.len()]
+                if port_raw.len() > 0u64 {
+                    port = parse_u16_strict(port_raw)?
+                }
+            }
+        } else {
+            match std.bytes.find_byte_opt(host_port, 58u8) { // ':'
+                .Some(colon_pos) => {
+                    let host_raw: [u8] = host_port[0u64..colon_pos]
+                    let port_raw: [u8] = host_port[colon_pos + 1u64..host_port.len()]
+                    if host_raw.len() > 0u64 {
+                        validate_domain_raw(host_raw)?
+                        host = percent_decode_bytes(host_raw)?
+                    }
+                    if port_raw.len() > 0u64 {
+                        port = parse_u16_strict(port_raw)?
+                    }
+                },
+                .None => {
+                    validate_domain_raw(host_port)?
+                    host = percent_decode_bytes(host_port)?
+                },
+            }
+        }
+    }
+
+    if std.bytes.find_byte_opt(host, 0u8).is_some() {
+        fail .InvalidUri { reason: "AMQP host must not contain NUL" }
+    }
+
+    // Split path and query at '?'
+    let path_raw: [u8] = rest
+    let query_raw: [u8] = rest[0u64..0u64]
+    if std.bytes.find_byte_opt(rest, 63u8) is .Some(qpos) {
+        path_raw = rest[0u64..qpos]
+        query_raw = rest[qpos + 1u64..rest.len()]
+    }
+
+    let vhost: str = if path_raw.len() == 0u64 {
+        "/"
+    } else {
+        // Strip leading '/'
+        percent_decode_bytes(path_raw[1u64..path_raw.len()])?
+    }
+    if !is_sendable_short_string(vhost) {
+        fail .InvalidUri { reason: "AMQP virtual host must be at most 255 bytes, without NUL" }
+    }
+
+    let query: AmqpQuery = if query_raw.len() > 0u64 {
+        parse_query_params(query_raw)?
+    } else {
+        AmqpQuery.default()
+    }
+
+    let mech: SaslMechanism = query.auth_mechanism ?? .Plain
+    if mech == .Plain {
+        if std.bytes.find_byte_opt(username, 0u8).is_some()
+            || std.bytes.find_byte_opt(password, 0u8).is_some()
+        {
+            fail .InvalidUri { reason: "SASL PLAIN credentials must not contain NUL" }
+        }
+    }
+
+    AmqpUri {
+        scheme,
+        userinfo: AmqpUserInfo { username, password },
+        host,
+        port,
+        vhost,
+        query,
+    }
+}
+
+/// Format an `AmqpUri` back into a canonical, round-trippable URI string.
+pub fn AmqpUri.to_string(u: AmqpUri) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(u.scheme.as_str())
+    out.push_str("://")
+    push_percent_encoded(u.userinfo.username, false, mut out)
+    out.push_byte(58u8) // ':'
+    push_percent_encoded(u.userinfo.password, false, mut out)
+    out.push_byte(64u8) // '@'
+    let host_raw: [u8] = u.host
+    if is_valid_ipv6(host_raw) {
+        out.push_byte(91u8) // '['
+        out.push_str(u.host)
+        out.push_byte(93u8) // ']'
+    } else {
+        push_percent_encoded(u.host, true, mut out)
+    }
+    out.push_byte(58u8) // ':'
+    out.push_u64(u.port.to_u64())
+    out.push_byte(47u8) // '/'
+    push_percent_encoded(u.vhost, false, mut out)
+
+    let first_q: bool = true
+    if u.query.frame_max is .Some(v) {
+        out.push_byte(if first_q { 63u8 } else { 38u8 })
+        first_q = false
+        out.push_str("frame_max=")
+        out.push_u64(v.to_u64())
+    }
+    if u.query.channel_max is .Some(v) {
+        out.push_byte(if first_q { 63u8 } else { 38u8 })
+        first_q = false
+        out.push_str("channel_max=")
+        out.push_u64(v.to_u64())
+    }
+    if u.query.heartbeat is .Some(v) {
+        out.push_byte(if first_q { 63u8 } else { 38u8 })
+        first_q = false
+        out.push_str("heartbeat=")
+        out.push_u64(v.to_u64())
+    }
+    if u.query.connection_timeout is .Some(v) {
+        if v != 0u64 {
+            out.push_byte(if first_q { 63u8 } else { 38u8 })
+            first_q = false
+            out.push_str("connection_timeout=")
+            out.push_u64(v)
+        }
+    }
+    if u.query.auth_mechanism is .Some(v) {
+        out.push_byte(if first_q { 63u8 } else { 38u8 })
+        out.push_str("auth_mechanism=")
+        out.push_str(v.name())
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// SASL Authentication Response Helpers
+// ---------------------------------------------------------------------------
+
+/// Encode SASL `PLAIN` response (`\0<username>\0<password>`), refusing embedded NUL bytes.
+pub fn sasl_plain_response(username: [u8], password: [u8]) -> Vec<u8> fails { AmqpError } {
+    if std.bytes.find_byte_opt(username, 0u8).is_some()
+        || std.bytes.find_byte_opt(password, 0u8).is_some()
+    {
+        fail .NulInPlainCredentials
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + username.len() + password.len())
+    out.push_byte(0u8)
+    out.push_bytes(username)
+    out.push_byte(0u8)
+    out.push_bytes(password)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode RabbitMQ `AMQPLAIN` response (unframed FieldTable entries `LOGIN` and `PASSWORD`).
+pub fn sasl_amqplain_response(username: [u8], password: [u8]) -> Vec<u8> fails { AmqpError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + username.len() + password.len())
+    encode_short_string("LOGIN", mut out)?
+    out.push_byte(83u8) // 'S'
+    encode_long_bytes(username, mut out)?
+    encode_short_string("PASSWORD", mut out)?
+    out.push_byte(83u8) // 'S'
+    encode_long_bytes(password, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

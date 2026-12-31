@@ -1,0 +1,223 @@
+/// Tests for AMQP 0-9-1 types, all 18 RabbitMQ `AmqpValue` tags, `FieldTable`, `FieldArray`,
+/// `DecimalValue`, `ShortString` validation, `MAX_FIELD_NESTING = 64`, and LSB-first `BitFlags`.
+namespace amqp_wire
+
+test "all_18_amqp_value_tags_and_integration_table" {
+    // Mirrors amq-protocol/types/tests/integration.rs::test_full_integration (exact 199-byte wire encoding)
+    let inner: FieldTable = FieldTable.new()
+    inner.push("baz", AmqpValue.long_string_str("blah42"))
+    inner.push("foo", .DecimalValue(DecimalValue { scale: 55u8, value: 999u32 }))
+
+    let arr: FieldArray = FieldArray.new()
+    arr.push(.Boolean(true))
+    arr.push(.Void)
+
+    let tbl: FieldTable = FieldTable.new()
+    tbl.push("aaaa", .ShortShortInt(42i8))
+    tbl.push("bar", .FieldTable(FieldTable.new()))
+    tbl.push("bbbb", .ShortShortUInt(64u8))
+    tbl.push("blah", .Boolean(false))
+    tbl.push("cccc", .ShortInt(32i16))
+    tbl.push("dddd", .ShortUInt(132u16))
+    tbl.push("eeee", .LongInt(-53i32))
+    tbl.push("ffff", .LongUInt(66666u32))
+    tbl.push("foo", .FieldArray(move arr))
+    tbl.push("gggg", .LongLongInt(-9999i64))
+    tbl.push("hhhh", .ByteArray([42u8, 1u8, 2u8, 3u8]))
+    tbl.push("iiii", .Float(42.3f32))
+    tbl.push("jjjj", .Double(0.00987654321))
+    tbl.push("kkkk", .Timestamp(1234567890u64))
+    tbl.push("llll", .Void)
+    tbl.push("oof", .FieldArray(FieldArray.new()))
+    tbl.push("tabl", .FieldTable(move inner))
+
+    let val: AmqpValue = .FieldTable(move tbl)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(val, mut out)?
+    // Matches amq-protocol integration test's exact 199-byte buffer
+    assert out.len() == 199u64
+
+    let r: Reader = Reader.new(out.view_of())
+    let decoded: AmqpValue = r.read_value()?
+    assert r.is_empty()
+    assert decoded == val
+}
+
+test "rabbitmq_tag_aliases_U_and_L" {
+    // 'U' (spec ShortInt) -> ShortInt, re-encodes as RabbitMQ 's'
+    let raw_u: [u8; 3] = [85u8, 0xFFu8, 0xFEu8] // 'U', -2i16
+    let r1: Reader = Reader.new(raw_u)
+    let v1: AmqpValue = r1.read_value()?
+    assert v1 == .ShortInt(-2i16)
+    assert r1.is_empty()
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(v1, mut out1)?
+    assert out1.view_of()[0u64] == 115u8 // 's'
+
+    // 'L' (spec LongLongUInt) -> LongLongInt (RabbitMQ treats both 'l' and 'L' as i64)
+    let raw_l: [u8; 9] = [76u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let r2: Reader = Reader.new(raw_l)
+    let v2: AmqpValue = r2.read_value()?
+    assert v2 == .LongLongInt(-1i64)
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(v2, mut out2)?
+    assert out2.view_of()[0u64] == 108u8 // 'l'
+
+    // Unknown tag fails
+    let bad: [u8; 1] = [122u8] // 'z'
+    let rb: Reader = Reader.new(bad)
+    let bad_res: Result<AmqpValue, AmqpError> = try rb.read_value()
+    assert bad_res == .Err(.InvalidValueTag { tag: 122u8 })
+}
+
+test "decimal_value_signed_mantissa_wire_vector" {
+    // -0.42: scale = 2, mantissa = -42i32 = 0xFFFF_FFD6 (4294967254)
+    let d: DecimalValue = DecimalValue.from_signed(2u8, -42i32)
+    assert d.scale == 2u8
+    assert d.value == 4294967254u32
+    assert d.signed_mantissa() == -42i32
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(.DecimalValue(d), mut out)?
+    assert out.view_of() == [68u8, 2u8, 255u8, 255u8, 255u8, 214u8]
+
+    let r: Reader = Reader.new(out.view_of())
+    assert r.read_value()? == .DecimalValue(d)
+}
+
+test "short_string_validation_and_nul_relay" {
+    let s255: str = std.text.repeat("a", 255u64)
+    let s256: str = std.text.repeat("a", 256u64)
+    assert is_sendable_short_string(s255)
+    assert !is_sendable_short_string(s256)
+
+    // Encoding > 255 fails with ShortStringTooLong
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r_long: Result<(), AmqpError> = try encode_short_string(s256, mut out)
+    assert r_long == .Err(.ShortStringTooLong { len: 256u64 })
+
+    // Decoding a short string with embedded NUL succeeds (RabbitMQ relay compatibility)
+    let nul_wire: [u8; 4] = [3u8, 97u8, 0u8, 98u8] // "a\0b"
+    let r: Reader = Reader.new(nul_wire)
+    let decoded: str = r.read_short_string()?
+    assert decoded.len() == 3u64
+    assert !is_sendable_short_string(decoded)
+
+    // Re-encoding a short string with NUL fails with ShortStringContainsNul
+    let r_nul: Result<(), AmqpError> = try encode_short_string(decoded, mut out)
+    assert r_nul == .Err(.ShortStringContainsNul)
+
+    // AmqpValue.ShortString cannot be encoded as a tagged field value
+    let r_unsup: Result<(), AmqpError> = try encode_value(.ShortString("ok"), mut out)
+    assert r_unsup == .Err(.UnsupportedFieldValueTag)
+}
+
+test "field_table_duplicate_keys_and_canonical_sort" {
+    // Wire table with duplicate key "a": first true, then false
+    let dup_wire: [u8; 12] = [0u8, 0u8, 0u8, 8u8, 1u8, 97u8, 116u8, 1u8, 1u8, 97u8, 116u8, 0u8]
+    let r: Reader = Reader.new(dup_wire)
+    let tbl: FieldTable = r.read_field_table()?
+    assert tbl.len() == 2u64
+    // Last-wins lookup
+    assert tbl.get_view("a") == .Some(.Boolean(false))
+    assert tbl.contains_key("a")
+    assert !tbl.contains_key("missing")
+
+    tbl.dedup_last_wins()
+    assert tbl.len() == 1u64
+    assert tbl.get_view("a") == .Some(.Boolean(false))
+
+    // Canonical sort matches BTreeMap lexicographic UTF-8 order
+    let t2: FieldTable = FieldTable.new()
+    t2.push("z-key", .Void)
+    t2.push("a-key", .LongInt(1i32))
+    t2.push("m-key", .Boolean(true))
+    t2.sort_by_key()
+    assert t2.entries[0u64].key == "a-key"
+    assert t2.entries[1u64].key == "m-key"
+    assert t2.entries[2u64].key == "z-key"
+}
+
+test "field_nesting_limit_64_ok_65_rejected_tables_and_arrays" {
+    // Build nested FieldTables: depth 64 succeeds, depth 65 rejected on BOTH encode and decode
+    let tbl64: AmqpValue = .Void
+    for _ in 0u32..MAX_FIELD_NESTING {
+        let t: FieldTable = FieldTable.new()
+        t.push("", move tbl64)
+        tbl64 = .FieldTable(move t)
+    }
+    let out64: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(tbl64, mut out64)?
+    let r64: Reader = Reader.new(out64.view_of())
+    let dec64: AmqpValue = r64.read_value()?
+    assert r64.is_empty()
+    assert dec64 == tbl64
+
+    let t65: FieldTable = FieldTable.new()
+    t65.push("", move tbl64)
+    let tbl65: AmqpValue = .FieldTable(move t65)
+    let out65: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc65: Result<(), AmqpError> = try encode_value(tbl65, mut out65)
+    assert enc65 == .Err(.NestingTooDeep { depth: 64u32, max: 64u32 })
+
+    // Wrap valid 64-level wire bytes in one more 'F' table -> 65 levels on wire -> decode rejects
+    let wire65: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire65.push_byte(70u8) // 'F'
+    wire65.push_u32_be((out64.len() + 1u64).to_u32())
+    wire65.push_byte(0u8) // empty ShortString key
+    wire65.push_bytes(out64.view_of())
+    let r65: Reader = Reader.new(wire65.view_of())
+    let dec65: Result<AmqpValue, AmqpError> = try r65.read_value()
+    assert dec65 == .Err(.NestingTooDeep { depth: 64u32, max: 64u32 })
+
+    // Same for FieldArray: 64 ok, 65 rejected on encode and decode
+    let arr64: AmqpValue = .Void
+    for _ in 0u32..MAX_FIELD_NESTING {
+        let a: FieldArray = FieldArray.new()
+        a.push(move arr64)
+        arr64 = .FieldArray(move a)
+    }
+    let aout64: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_value(arr64, mut aout64)?
+    let ra64: Reader = Reader.new(aout64.view_of())
+    assert ra64.read_value()? == arr64
+
+    let awire65: std.bytes.Bytes = std.bytes.Bytes.new()
+    awire65.push_byte(65u8) // 'A'
+    awire65.push_u32_be(aout64.len().to_u32())
+    awire65.push_bytes(aout64.view_of())
+    let ra65: Reader = Reader.new(awire65.view_of())
+    let adec65: Result<AmqpValue, AmqpError> = try ra65.read_value()
+    assert adec65 == .Err(.NestingTooDeep { depth: 64u32, max: 64u32 })
+}
+
+test "bit_flags_lsb_first_packing_and_unpacking" {
+    // Empty flags
+    assert pack_bits([]) == []
+    assert unpack_bits([], 0u64)? == []
+
+    // 5 bits: [T, F, F, T, T] -> 0b0001_1001 = 25
+    let bf: BitFlags = BitFlags.new()
+    bf.push(true)
+    bf.push(false)
+    bf.push(false)
+    bf.push(true)
+    bf.push(true)
+    assert bf.to_bytes() == [0b0001_1001u8]
+
+    // 10 bits: [T, F, F, T, T, T, F, F, T, T] -> [0b0011_1001, 0b0000_0011]
+    bf.push(true)
+    bf.push(false)
+    bf.push(false)
+    bf.push(true)
+    bf.push(true)
+    let packed: Vec<u8> = bf.to_bytes()
+    assert packed == [0b0011_1001u8, 0b0000_0011u8]
+
+    let unpacked: BitFlags = BitFlags.from_bytes(packed.view_of(), 10u64)?
+    assert unpacked == bf
+    assert unpacked.get(0u64) == .Some(true)
+    assert unpacked.get(1u64) == .Some(false)
+    assert unpacked.get(9u64) == .Some(true)
+    assert unpacked.get(10u64) == .None
+}

@@ -1,0 +1,184 @@
+/// Seeded `std.Tape` property and fuzz tests for `amqp_wire` (field values, properties,
+/// multi-frame streaming round-trips, and arbitrary malformed input safety).
+namespace amqp_wire
+
+priv fn gen_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = (33u64 + t.pick(90u64)).to_u8()
+        out.push_byte(ch)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn gen_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u32) -> AmqpValue {
+    let limit: u64 = if depth >= 3u32 { 15u64 } else { 17u64 }
+    let kind: u64 = t.pick(limit)
+    match kind {
+        0u64 => .Boolean(t.pick(2u64) == 1u64),
+        1u64 => .ShortShortInt((t.pick(256u64).to_u8()).to_i8()),
+        2u64 => .ShortShortUInt(t.pick(256u64).to_u8()),
+        3u64 => .ShortInt((t.pick(65536u64).to_u16()).to_i16()),
+        4u64 => .ShortUInt(t.pick(65536u64).to_u16()),
+        5u64 => .LongInt((t.pick(1_000_000u64).to_i32()) - 500_000i32),
+        6u64 => .LongUInt(t.pick(1_000_000u64).to_u32()),
+        7u64 => .LongLongInt((t.pick(10_000_000u64).to_i64()) - 5_000_000i64),
+        8u64 => .Float((t.pick(2000u64).to_i32() - 1000i32).to_f32() * 0.25f32),
+        9u64 => .Double((t.pick(20000u64).to_i64() - 10000i64).to_f64() * 0.125),
+        10u64 => .DecimalValue(DecimalValue {
+            scale: t.pick(10u64).to_u8(),
+            value: t.pick(1_000_000u64).to_u32(),
+        }),
+        11u64 => .LongString(gen_bytes(mut t, 24u64)),
+        12u64 => .Timestamp(1_700_000_000u64 + t.pick(100_000_000u64)),
+        13u64 => .ByteArray(gen_bytes(mut t, 24u64)),
+        14u64 => .Void,
+        15u64 => {
+            let arr: FieldArray = FieldArray.new()
+            let count: u64 = t.pick(4u64)
+            let i: u64 = 0u64
+            while i < count {
+                arr.push(gen_value(mut t, depth + 1u32))
+                i += 1u64
+            }
+            .FieldArray(move arr)
+        },
+        _ => .FieldTable(gen_table(mut t, depth + 1u32)),
+    }
+}
+
+priv fn gen_table(mut t: std.Tape, depth: u32) -> FieldTable {
+    let tbl: FieldTable = FieldTable.new()
+    let count: u64 = t.pick(5u64)
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = gen_ascii_str(mut t, 12u64)
+        let v: AmqpValue = gen_value(mut t, depth)
+        tbl.push(move k, move v)
+        i += 1u64
+    }
+    tbl
+}
+
+test "prop_field_table_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tbl: FieldTable = gen_table(mut t, 0u32)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_field_table(tbl, mut out)?
+    let r: Reader = Reader.new(out.view_of())
+    let decoded: FieldTable = r.read_field_table()?
+    assert r.is_empty()
+    assert decoded == tbl
+}
+
+test "prop_basic_properties_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let props: BasicProperties = BasicProperties {
+        content_type: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 20u64)) } else { .None },
+        content_encoding: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 12u64)) } else { .None },
+        headers: if t.pick(2u64) == 1u64 { .Some(gen_table(mut t, 1u32)) } else { .None },
+        delivery_mode: if t.pick(2u64) == 1u64 { .Some((1u64 + t.pick(2u64)).to_u8()) } else { .None },
+        priority: if t.pick(2u64) == 1u64 { .Some(t.pick(10u64).to_u8()) } else { .None },
+        correlation_id: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 16u64)) } else { .None },
+        reply_to: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 16u64)) } else { .None },
+        expiration: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 8u64)) } else { .None },
+        message_id: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 16u64)) } else { .None },
+        timestamp: if t.pick(2u64) == 1u64 { .Some(1_700_000_000u64 + t.pick(1_000_000u64)) } else { .None },
+        kind: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 16u64)) } else { .None },
+        user_id: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 12u64)) } else { .None },
+        app_id: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 12u64)) } else { .None },
+        cluster_id: if t.pick(2u64) == 1u64 { .Some(gen_ascii_str(mut t, 12u64)) } else { .None },
+    }
+    let hdr: ContentHeader = ContentHeader.basic(t.pick(1_000_000u64), move props)
+    let frame: Frame = .Header { channel: (1u64 + t.pick(100u64)).to_u16(), header: move hdr }
+    let wire: Vec<u8> = encode_frame(frame)?
+    let parsed: ParseFrameResult = parse_frame(wire.view_of())?
+    assert parsed == .Complete { frame, consumed: wire.len() }
+}
+
+test "prop_multi_frame_stream_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(6u64)
+    let frames: Vec<Frame> = Vec.with_capacity<Frame>(count)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        let ch: u16 = (1u64 + t.pick(64u64)).to_u16()
+        let kind: u64 = t.pick(5u64)
+        let f: Frame = match kind {
+            0u64 => .Heartbeat { channel: 0u16 },
+            1u64 => .Body { channel: ch, payload: gen_bytes(mut t, 48u64) },
+            2u64 => .Method {
+                channel: ch,
+                method: .Basic(.Publish(BasicPublish {
+                    exchange: gen_ascii_str(mut t, 12u64),
+                    routing_key: gen_ascii_str(mut t, 16u64),
+                    mandatory: t.pick(2u64) == 1u64,
+                    immediate: t.pick(2u64) == 1u64,
+                })),
+            },
+            3u64 => .Method {
+                channel: ch,
+                method: .Basic(.Nack(BasicNack {
+                    delivery_tag: 1u64 + t.pick(10_000u64),
+                    multiple: t.pick(2u64) == 1u64,
+                    requeue: t.pick(2u64) == 1u64,
+                })),
+            },
+            _ => .Method {
+                channel: ch,
+                method: .Queue(.Declare(QueueDeclare {
+                    queue: gen_ascii_str(mut t, 16u64),
+                    passive: t.pick(2u64) == 1u64,
+                    durable: t.pick(2u64) == 1u64,
+                    exclusive: t.pick(2u64) == 1u64,
+                    auto_delete: t.pick(2u64) == 1u64,
+                    nowait: t.pick(2u64) == 1u64,
+                    arguments: gen_table(mut t, 1u32),
+                })),
+            },
+        }
+        encode_frame_into(f, mut stream)?
+        frames.push(move f)
+        i += 1u64
+    }
+
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    let raw: [u8] = stream.view_of()
+    while pos < raw.len() {
+        let res: ParseFrameResult = parse_frame(raw[pos..raw.len()])?
+        match res {
+            .Complete { frame, consumed } => {
+                assert frame == frames[idx]
+                pos += consumed
+                idx += 1u64
+            },
+            .Incomplete { .. } => assert false,
+        }
+    }
+    assert idx == frames.len()
+}
+
+test "prop_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = gen_bytes(mut t, 64u64)
+    let fl: FrameLenResult = frame_len(raw.view_of())
+    assert fl is .Incomplete { .. } || fl is .Complete { .. }
+    let res: Result<ParseFrameResult, AmqpError> = try parse_frame_with_max(raw.view_of(), 4096u64)
+    assert res.is_ok() || res.is_err()
+}

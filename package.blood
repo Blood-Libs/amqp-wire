@@ -1,0 +1,16 @@
+/// Pure Blood sans-I/O binary wire codec for AMQP 0-9-1 (RabbitMQ).
+///
+/// Implements Protocol Header, streaming incremental framing (`Method`, `Header`, `Body`, `Heartbeat`),
+/// all 18 RabbitMQ `AMQPValue` / `FieldTable` / `FieldArray` types with `MAX_FIELD_NESTING = 64`,
+/// LSB-first `BitFlags`, 14-flag `BasicProperties`, all AMQP 0-9-1 + RabbitMQ extension classes
+/// (`Connection`, `Channel`, `Access`, `Exchange`, `Queue`, `Basic`, `Confirm`, `Tx`),
+/// and RFC / RabbitMQ `amqp://` & `amqps://` URI parsing.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "amqp_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

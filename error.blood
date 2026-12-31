@@ -1,0 +1,196 @@
+/// AMQP 0-9-1 wire codec error types, frame channel-rule errors, and AMQP reply codes.
+namespace amqp_wire
+
+/// Channel-rule violation reported by `Frame.validate` and refused by `encode_frame_into`.
+@derive(Copy, Eq, Show)
+pub enum FrameRuleError {
+    /// A `Connection` class method appeared on a non-zero channel (`503 COMMAND-INVALID`).
+    ConnectionMethodOnChannel { channel: u16 }
+    /// A non-`Connection` method appeared on channel `0` (`504 CHANNEL-ERROR`).
+    MethodOnChannel0
+    /// A content header frame appeared on channel `0` (`504 CHANNEL-ERROR`).
+    ContentHeaderOnChannel0
+    /// A content header frame had a class ID other than `60` (`Basic`) (`501 FRAME-ERROR`).
+    ContentHeaderClass { class_id: u16 }
+    /// A content body frame appeared on channel `0` (`504 CHANNEL-ERROR`).
+    ContentBodyOnChannel0
+    /// A heartbeat frame appeared on a non-zero channel (`501 FRAME-ERROR`).
+    HeartbeatOnChannel { channel: u16 }
+}
+
+/// AMQP 0-9-1 soft (channel-level) reply error codes.
+@derive(Copy, Eq, Show)
+pub enum SoftError {
+    ContentTooLarge
+    NoRoute
+    NoConsumers
+    AccessRefused
+    NotFound
+    ResourceLocked
+    PreconditionFailed
+}
+
+/// AMQP 0-9-1 hard (connection-level) reply error codes.
+@derive(Copy, Eq, Show)
+pub enum HardError {
+    ConnectionForced
+    InvalidPath
+    FrameError
+    SyntaxError
+    CommandInvalid
+    ChannelError
+    UnexpectedFrame
+    ResourceError
+    NotAllowed
+    NotImplemented
+    InternalError
+}
+
+/// Return the numeric AMQP reply code for a `SoftError`.
+@inline(always)
+pub fn SoftError.code(e: SoftError) -> u16 {
+    match e {
+        .ContentTooLarge => 311u16,
+        .NoRoute => 312u16,
+        .NoConsumers => 313u16,
+        .AccessRefused => 403u16,
+        .NotFound => 404u16,
+        .ResourceLocked => 405u16,
+        .PreconditionFailed => 406u16,
+    }
+}
+
+/// Decode a numeric AMQP reply code into a `SoftError`, if recognized.
+@inline(always)
+pub fn SoftError.from_code(code: u16) -> Option<SoftError> {
+    match code {
+        311u16 => .Some(.ContentTooLarge),
+        312u16 => .Some(.NoRoute),
+        313u16 => .Some(.NoConsumers),
+        403u16 => .Some(.AccessRefused),
+        404u16 => .Some(.NotFound),
+        405u16 => .Some(.ResourceLocked),
+        406u16 => .Some(.PreconditionFailed),
+        _ => .None,
+    }
+}
+
+/// Return the AMQP spec constant name for a `SoftError`.
+pub fn SoftError.name(e: SoftError) -> str {
+    match e {
+        .ContentTooLarge => "CONTENT-TOO-LARGE",
+        .NoRoute => "NO-ROUTE",
+        .NoConsumers => "NO-CONSUMERS",
+        .AccessRefused => "ACCESS-REFUSED",
+        .NotFound => "NOT-FOUND",
+        .ResourceLocked => "RESOURCE-LOCKED",
+        .PreconditionFailed => "PRECONDITION-FAILED",
+    }
+}
+
+/// Return the numeric AMQP reply code for a `HardError`.
+@inline(always)
+pub fn HardError.code(e: HardError) -> u16 {
+    match e {
+        .ConnectionForced => 320u16,
+        .InvalidPath => 402u16,
+        .FrameError => 501u16,
+        .SyntaxError => 502u16,
+        .CommandInvalid => 503u16,
+        .ChannelError => 504u16,
+        .UnexpectedFrame => 505u16,
+        .ResourceError => 506u16,
+        .NotAllowed => 530u16,
+        .NotImplemented => 540u16,
+        .InternalError => 541u16,
+    }
+}
+
+/// Decode a numeric AMQP reply code into a `HardError`, if recognized.
+@inline(always)
+pub fn HardError.from_code(code: u16) -> Option<HardError> {
+    match code {
+        320u16 => .Some(.ConnectionForced),
+        402u16 => .Some(.InvalidPath),
+        501u16 => .Some(.FrameError),
+        502u16 => .Some(.SyntaxError),
+        503u16 => .Some(.CommandInvalid),
+        504u16 => .Some(.ChannelError),
+        505u16 => .Some(.UnexpectedFrame),
+        506u16 => .Some(.ResourceError),
+        530u16 => .Some(.NotAllowed),
+        540u16 => .Some(.NotImplemented),
+        541u16 => .Some(.InternalError),
+        _ => .None,
+    }
+}
+
+/// Return the AMQP spec constant name for a `HardError`.
+pub fn HardError.name(e: HardError) -> str {
+    match e {
+        .ConnectionForced => "CONNECTION-FORCED",
+        .InvalidPath => "INVALID-PATH",
+        .FrameError => "FRAME-ERROR",
+        .SyntaxError => "SYNTAX-ERROR",
+        .CommandInvalid => "COMMAND-INVALID",
+        .ChannelError => "CHANNEL-ERROR",
+        .UnexpectedFrame => "UNEXPECTED-FRAME",
+        .ResourceError => "RESOURCE-ERROR",
+        .NotAllowed => "NOT-ALLOWED",
+        .NotImplemented => "NOT-IMPLEMENTED",
+        .InternalError => "INTERNAL-ERROR",
+    }
+}
+
+/// Map a `FrameRuleError` to the AMQP 0-9-1 connection-close `HardError`.
+@inline(always)
+pub fn FrameRuleError.hard_error(e: FrameRuleError) -> HardError {
+    match e {
+        .ConnectionMethodOnChannel { .. } => .CommandInvalid,
+        .MethodOnChannel0 | .ContentHeaderOnChannel0 | .ContentBodyOnChannel0 => .ChannelError,
+        .ContentHeaderClass { .. } | .HeartbeatOnChannel { .. } => .FrameError,
+    }
+}
+
+/// Errors produced by AMQP 0-9-1 decoding, encoding, validation, and URI parsing.
+@derive(Eq, Show)
+pub enum AmqpError {
+    /// Input truncated inside a bounded payload or fixed-width scalar.
+    UnexpectedEof { offset: u64, needed: u64 }
+    /// Protocol header bytes did not start with `"AMQP\x00"`.
+    InvalidProtocolHeader
+    /// Frame type byte was not `1` (Method), `2` (Header), `3` (Body), `8` (Heartbeat), or `'A'`.
+    InvalidFrameType { raw: u8 }
+    /// Frame end marker byte was not `0xCE` (`206`).
+    InvalidFrameEnd { expected: u8, found: u8 }
+    /// Frame payload exceeded the caller-supplied maximum frame size.
+    FrameSizeExceeded { size: u64, max: u64 }
+    /// Heartbeat frame carried a non-empty payload.
+    HeartbeatPayloadNotEmpty { len: u32 }
+    /// Extra unconsumed bytes remained at the end of a frame, field table, or field array.
+    TrailingBytes { remaining: u64 }
+    /// Unknown RabbitMQ/AMQP field value type tag byte.
+    InvalidValueTag { tag: u8 }
+    /// Unknown AMQP class identifier.
+    InvalidClassId { class_id: u16 }
+    /// Unknown AMQP method identifier within a known class.
+    InvalidMethodId { class_id: u16, method_id: u16 }
+    /// Short string exceeded the AMQP 255-byte limit.
+    ShortStringTooLong { len: u64 }
+    /// Short string contained an embedded NUL (`0x00`) byte when encoding.
+    ShortStringContainsNul
+    /// `AmqpValue.ShortString` has no AMQP field value tag and cannot be encoded inside a table or array.
+    UnsupportedFieldValueTag
+    /// Encoded payload, long string, field array, or field table exceeded `u32::MAX` bytes.
+    LengthOverflow { len: u64 }
+    /// Nested `FieldTable`/`FieldArray` depth exceeded `MAX_FIELD_NESTING` (`64`).
+    NestingTooDeep { depth: u32, max: u32 }
+    /// Short string bytes were not valid UTF-8.
+    InvalidUtf8
+    /// Frame violated an AMQP 0-9-1 channel or header class rule.
+    InvalidFrame { rule: FrameRuleError }
+    /// Invalid AMQP/AMQPS URI (never echoes credentials).
+    InvalidUri { reason: str }
+    /// SASL PLAIN credentials contained an embedded NUL byte.
+    NulInPlainCredentials
+}

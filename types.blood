@@ -1,0 +1,606 @@
+/// Core AMQP 0-9-1 protocol constants, scalar/compound types, `FieldTable`, `FieldArray`,
+/// `AmqpValue` (all 18 RabbitMQ field types), and LSB-first `BitFlags` helpers.
+namespace amqp_wire
+
+// ---------------------------------------------------------------------------
+// Protocol & wire framing constants (AMQP 0-9-1 + RabbitMQ specification)
+// ---------------------------------------------------------------------------
+
+/// Protocol magic prefix (`"AMQP"`).
+pub const PROTOCOL_NAME: str = "AMQP"
+/// Default AMQP 0-9-1 major version byte (`0`).
+pub const PROTOCOL_MAJOR: u8 = 0u8
+/// Default AMQP 0-9-1 minor version byte (`9`).
+pub const PROTOCOL_MINOR: u8 = 9u8
+/// Default AMQP 0-9-1 revision byte (`1`).
+pub const PROTOCOL_REVISION: u8 = 1u8
+/// Byte length of the AMQP protocol header (`"AMQP\x00\x00\x09\x01"`).
+pub const PROTOCOL_HEADER_SIZE: u64 = 8u64
+
+/// Default plain AMQP port (`5672`).
+pub const DEFAULT_AMQP_PORT: u16 = 5672u16
+/// Default TLS AMQPS port (`5671`).
+pub const DEFAULT_AMQPS_PORT: u16 = 5671u16
+
+/// Frame type byte for AMQP Method frames (`1`).
+pub const FRAME_METHOD: u8 = 1u8
+/// Frame type byte for AMQP Content Header frames (`2`).
+pub const FRAME_HEADER: u8 = 2u8
+/// Frame type byte for AMQP Content Body frames (`3`).
+pub const FRAME_BODY: u8 = 3u8
+/// Frame type byte for AMQP Heartbeat frames (`8`).
+pub const FRAME_HEARTBEAT: u8 = 8u8
+/// Mandatory AMQP frame terminator octet (`0xCE` = `206`).
+pub const FRAME_END: u8 = 0xCEu8
+
+/// Frame header length: `type(1) + channel(2) + size(4) = 7` bytes.
+pub const FRAME_HEADER_SIZE: u64 = 7u64
+/// Frame terminator length: `1` byte (`0xCE`).
+pub const FRAME_END_SIZE: u64 = 1u64
+/// Total per-frame framing overhead: `7 + 1 = 8` bytes.
+pub const FRAME_OVERHEAD: u64 = 8u64
+/// Minimum negotiated frame size per RabbitMQ 4.1+ specification (`8192` bytes).
+pub const FRAME_MIN_SIZE: u32 = 8192u32
+/// Standard AMQP normal reply code (`200`).
+pub const REPLY_SUCCESS: u16 = 200u16
+
+/// Maximum byte length of an AMQP `ShortString` (`255`).
+pub const MAX_SHORT_STRING_LEN: u64 = 255u64
+/// Maximum nesting depth for recursive `FieldTable` / `FieldArray` values (`64`).
+pub const MAX_FIELD_NESTING: u32 = 64u32
+
+// Class identifiers
+pub const CLASS_CONNECTION: u16 = 10u16
+pub const CLASS_CHANNEL: u16 = 20u16
+pub const CLASS_ACCESS: u16 = 30u16
+pub const CLASS_EXCHANGE: u16 = 40u16
+pub const CLASS_QUEUE: u16 = 50u16
+pub const CLASS_BASIC: u16 = 60u16
+pub const CLASS_CONFIRM: u16 = 85u16
+pub const CLASS_TX: u16 = 90u16
+
+// ---------------------------------------------------------------------------
+// ProtocolVersion
+// ---------------------------------------------------------------------------
+
+/// AMQP protocol version triple carried by the 8-byte Protocol Header.
+@derive(Copy, Eq, Show)
+pub struct ProtocolVersion {
+    pub major: u8
+    pub minor: u8
+    pub revision: u8
+}
+
+/// Return the standard AMQP 0-9-1 protocol version (`0.9.1`).
+@inline(always)
+pub fn ProtocolVersion.amqp_0_9_1() -> ProtocolVersion {
+    ProtocolVersion {
+        major: PROTOCOL_MAJOR,
+        minor: PROTOCOL_MINOR,
+        revision: PROTOCOL_REVISION,
+    }
+}
+
+/// True iff this version equals AMQP `0.9.1`.
+@inline(always)
+pub fn ProtocolVersion.is_0_9_1(v: ProtocolVersion) -> bool {
+    v.major == 0u8 && v.minor == 9u8 && v.revision == 1u8
+}
+
+// ---------------------------------------------------------------------------
+// DecimalValue
+// ---------------------------------------------------------------------------
+
+/// AMQP decimal value (`'D'`): `mantissa / 10^scale`.
+///
+/// Matches AMQP 0-9-1 and `amq-protocol-types`: `value` stores the 4 big-endian
+/// mantissa bytes as `u32` (two's-complement signed `i32` bit pattern for negative values).
+@derive(Copy, Eq, Show)
+pub struct DecimalValue {
+    pub scale: u8
+    pub value: u32
+}
+
+/// Construct a `DecimalValue` from `scale` and a signed 32-bit mantissa.
+@inline(always)
+pub fn DecimalValue.from_signed(scale: u8, mantissa: i32) -> DecimalValue {
+    DecimalValue { scale, value: mantissa.to_u32() }
+}
+
+/// Interpret the mantissa bits as a signed `i32`.
+@inline(always)
+pub fn DecimalValue.signed_mantissa(d: DecimalValue) -> i32 {
+    d.value.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// ShortString validation
+// ---------------------------------------------------------------------------
+
+/// Check whether `s` is a sendable AMQP `ShortString` (`<= 255` bytes and no NUL byte).
+@inline(always)
+pub fn is_sendable_short_string(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() > MAX_SHORT_STRING_LEN {
+        return false
+    }
+    std.bytes.find_byte_opt(raw, 0u8).is_none()
+}
+
+/// Validate `s` for encoding as an AMQP `ShortString` and return its byte length (`0..=255`).
+@inline(always)
+pub fn validate_short_string(s: str) -> u8 fails { AmqpError } {
+    let raw: [u8] = s
+    if raw.len() > MAX_SHORT_STRING_LEN {
+        fail .ShortStringTooLong { len: raw.len() }
+    }
+    if std.bytes.find_byte_opt(raw, 0u8).is_some() {
+        fail .ShortStringContainsNul
+    }
+    raw.len().to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// AmqpType (RabbitMQ 0-9-1 field value type tags)
+// ---------------------------------------------------------------------------
+
+/// Discriminator for all AMQP 0-9-1 / RabbitMQ field types.
+@derive(Copy, Eq, Show)
+pub enum AmqpType {
+    Boolean
+    ShortShortInt
+    ShortShortUInt
+    ShortInt
+    ShortUInt
+    LongInt
+    LongUInt
+    LongLongInt
+    LongLongUInt
+    Float
+    Double
+    DecimalValue
+    ShortString
+    LongString
+    FieldArray
+    Timestamp
+    FieldTable
+    ByteArray
+    Void
+}
+
+/// Decode an AMQP / RabbitMQ wire type tag byte into an `AmqpType`.
+///
+/// Follows RabbitMQ & `amq-protocol-types` conventions:
+/// - Both `'s'` (`115`) and `'U'` (`85`) map to `ShortInt` (`i16`).
+/// - Both `'l'` (`108`) and `'L'` (`76`) map to `LongLongInt` (`i64`).
+/// - `'x'` (`120`) maps to RabbitMQ `ByteArray`.
+@inline(always)
+pub fn AmqpType.from_tag(tag: u8) -> AmqpType fails { AmqpError } {
+    match tag {
+        116u8 => .Boolean,         // 't'
+        98u8 => .ShortShortInt,    // 'b'
+        66u8 => .ShortShortUInt,   // 'B'
+        115u8 | 85u8 => .ShortInt, // 's' | 'U'
+        117u8 => .ShortUInt,       // 'u'
+        73u8 => .LongInt,          // 'I'
+        105u8 => .LongUInt,        // 'i'
+        108u8 | 76u8 => .LongLongInt, // 'l' | 'L'
+        102u8 => .Float,           // 'f'
+        100u8 => .Double,          // 'd'
+        68u8 => .DecimalValue,     // 'D'
+        83u8 => .LongString,       // 'S'
+        65u8 => .FieldArray,       // 'A'
+        84u8 => .Timestamp,        // 'T'
+        70u8 => .FieldTable,       // 'F'
+        120u8 => .ByteArray,       // 'x'
+        86u8 => .Void,             // 'V'
+        _ => fail .InvalidValueTag { tag },
+    }
+}
+
+/// Return the canonical RabbitMQ wire type tag byte for an `AmqpType`.
+/// Fails with `UnsupportedFieldValueTag` for `AmqpType.ShortString`.
+@inline(always)
+pub fn AmqpType.to_tag(t: AmqpType) -> u8 fails { AmqpError } {
+    match t {
+        .Boolean => 116u8,         // 't'
+        .ShortShortInt => 98u8,    // 'b'
+        .ShortShortUInt => 66u8,   // 'B'
+        .ShortInt => 115u8,        // 's' (RabbitMQ)
+        .ShortUInt => 117u8,       // 'u'
+        .LongInt => 73u8,          // 'I'
+        .LongUInt => 105u8,        // 'i'
+        .LongLongInt | .LongLongUInt => 108u8, // 'l' (RabbitMQ)
+        .Float => 102u8,           // 'f'
+        .Double => 100u8,          // 'd'
+        .DecimalValue => 68u8,     // 'D'
+        .ShortString => fail .UnsupportedFieldValueTag,
+        .LongString => 83u8,       // 'S'
+        .FieldArray => 65u8,       // 'A'
+        .Timestamp => 84u8,        // 'T'
+        .FieldTable => 70u8,       // 'F'
+        .ByteArray => 120u8,       // 'x'
+        .Void => 86u8,             // 'V'
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FieldEntry, FieldTable, FieldArray, AmqpValue
+// ---------------------------------------------------------------------------
+
+/// A single key/value pair inside an AMQP `FieldTable`.
+@derive(Eq)
+pub struct FieldEntry {
+    pub key: str
+    pub value: AmqpValue
+}
+
+/// Order-preserving AMQP `FieldTable` backed by `Vec<FieldEntry>`.
+///
+/// Preserves wire insertion order deterministically without hash-map overhead,
+/// supports last-wins key lookup via `get_view` / `set`, and can be canonically
+/// sorted by UTF-8 byte order via `sort_by_key` to match `BTreeMap` wire order.
+@derive(Eq)
+pub struct FieldTable {
+    pub entries: Vec<FieldEntry>
+}
+
+/// Ordered sequence of tagged `AmqpValue` items (`'A'`).
+@derive(Eq)
+pub struct FieldArray {
+    pub items: Vec<AmqpValue>
+}
+
+/// Dynamic AMQP 0-9-1 / RabbitMQ field value covering all 18 tags (`t`, `b`, `B`, `s`/`U`,
+/// `u`, `I`, `i`, `l`/`L`, `f`, `d`, `D`, `S`, `A`, `T`, `F`, `V`, `x`) plus `ShortString`.
+@derive(Eq)
+pub enum AmqpValue {
+    Boolean(bool)
+    ShortShortInt(i8)
+    ShortShortUInt(u8)
+    ShortInt(i16)
+    ShortUInt(u16)
+    LongInt(i32)
+    LongUInt(u32)
+    LongLongInt(i64)
+    Float(f32)
+    Double(f64)
+    DecimalValue(DecimalValue)
+    /// Method-argument short string only; refused when encoding inside `FieldTable`/`FieldArray`.
+    ShortString(str)
+    /// Arbitrary byte payload (4-byte big-endian length prefix, tag `'S'`).
+    LongString(Vec<u8>)
+    FieldArray(FieldArray)
+    Timestamp(u64)
+    FieldTable(FieldTable)
+    /// RabbitMQ binary byte array (4-byte big-endian length prefix, tag `'x'`).
+    ByteArray(Vec<u8>)
+    Void
+}
+
+/// Return the `AmqpType` discriminator corresponding to an `AmqpValue`.
+@inline(always)
+pub fn AmqpValue.amqp_type(v: AmqpValue) -> AmqpType {
+    match v {
+        .Boolean(_) => .Boolean,
+        .ShortShortInt(_) => .ShortShortInt,
+        .ShortShortUInt(_) => .ShortShortUInt,
+        .ShortInt(_) => .ShortInt,
+        .ShortUInt(_) => .ShortUInt,
+        .LongInt(_) => .LongInt,
+        .LongUInt(_) => .LongUInt,
+        .LongLongInt(_) => .LongLongInt,
+        .Float(_) => .Float,
+        .Double(_) => .Double,
+        .DecimalValue(_) => .DecimalValue,
+        .ShortString(_) => .ShortString,
+        .LongString(_) => .LongString,
+        .FieldArray(_) => .FieldArray,
+        .Timestamp(_) => .Timestamp,
+        .FieldTable(_) => .FieldTable,
+        .ByteArray(_) => .ByteArray,
+        .Void => .Void,
+    }
+}
+
+/// Convenience constructor turning a UTF-8 `str` into `AmqpValue.LongString`.
+pub fn AmqpValue.long_string_str(s: str) -> AmqpValue {
+    .LongString(std.bytes.of_str(s))
+}
+
+/// Create an empty `FieldTable`.
+@inline(always)
+pub fn FieldTable.new() -> FieldTable {
+    FieldTable { entries: [] }
+}
+
+/// Create an empty `FieldTable` with pre-allocated entry capacity.
+@inline(always)
+pub fn FieldTable.with_capacity(cap: u64) -> FieldTable {
+    FieldTable { entries: Vec.with_capacity<FieldEntry>(cap) }
+}
+
+/// Number of entries in the `FieldTable`.
+@inline(always)
+pub fn FieldTable.len(t: FieldTable) -> u64 {
+    t.entries.len()
+}
+
+/// True iff the `FieldTable` has no entries.
+@inline(always)
+pub fn FieldTable.is_empty(t: FieldTable) -> bool {
+    t.entries.is_empty()
+}
+
+/// Append a `(key, value)` entry in O(1) preserving insertion order.
+@inline(always)
+pub fn FieldTable.push(mut t: FieldTable, move key: str, move value: AmqpValue) {
+    t.entries.push(FieldEntry { key, value })
+}
+
+/// Insert or replace the value for `key` (updating in place if already present).
+pub fn FieldTable.set(mut t: FieldTable, move key: str, move value: AmqpValue) {
+    let i: u64 = 0u64
+    let n: u64 = t.entries.len()
+    while i < n {
+        if t.entries[i].key == key {
+            t.entries[i].value = move value
+            return
+        }
+        i += 1u64
+    }
+    t.entries.push(FieldEntry { key, value })
+}
+
+/// Look up `key` returning a read-only view of the last matching value (RabbitMQ last-wins).
+pub fn FieldTable.get_view(t: FieldTable, key: str) -> Option<view AmqpValue> {
+    let i: u64 = t.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if t.entries[i].key == key {
+            return .Some(t.entries[i].value)
+        }
+    }
+    .None
+}
+
+/// Return true iff `key` is present in the `FieldTable`.
+pub fn FieldTable.contains_key(t: FieldTable, key: str) -> bool {
+    t.get_view(key).is_some()
+}
+
+/// Borrow the entries slice in wire/insertion order.
+@inline(always)
+pub fn FieldTable.entries_view(t: FieldTable) -> [FieldEntry] {
+    t.entries.view_of()
+}
+
+/// Collapse duplicate keys in-place keeping the last value (matching RabbitMQ / `BTreeMap` semantics).
+pub fn FieldTable.dedup_last_wins(mut t: FieldTable) {
+    let n: u64 = t.entries.len()
+    if n <= 1u64 {
+        return
+    }
+    let out: Vec<FieldEntry> = Vec.with_capacity<FieldEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let found: bool = false
+        let found_idx: u64 = 0u64
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j].key == t.entries[i].key {
+                found = true
+                found_idx = j
+                break
+            }
+            j += 1u64
+        }
+        if found {
+            out[found_idx].value = t.entries[i].value.clone()
+        } else {
+            out.push(FieldEntry {
+                key: t.entries[i].key.clone(),
+                value: t.entries[i].value.clone(),
+            })
+        }
+        i += 1u64
+    }
+    t.entries = move out
+}
+
+/// Sort entries in-place by UTF-8 byte order of `key` (canonical `BTreeMap` order).
+pub fn FieldTable.sort_by_key(mut t: FieldTable) {
+    t.entries.sort_by { (a: FieldEntry, b: FieldEntry) -> Ordering =>
+        std.text.cmp(a.key, b.key)
+    }
+}
+
+/// Create an empty `FieldArray`.
+@inline(always)
+pub fn FieldArray.new() -> FieldArray {
+    FieldArray { items: [] }
+}
+
+/// Create an empty `FieldArray` with pre-allocated capacity.
+@inline(always)
+pub fn FieldArray.with_capacity(cap: u64) -> FieldArray {
+    FieldArray { items: Vec.with_capacity<AmqpValue>(cap) }
+}
+
+/// Append an `AmqpValue` to the `FieldArray`.
+@inline(always)
+pub fn FieldArray.push(mut a: FieldArray, move value: AmqpValue) {
+    a.items.push(move value)
+}
+
+/// Number of items in the `FieldArray`.
+@inline(always)
+pub fn FieldArray.len(a: FieldArray) -> u64 {
+    a.items.len()
+}
+
+/// True iff the `FieldArray` is empty.
+@inline(always)
+pub fn FieldArray.is_empty(a: FieldArray) -> bool {
+    a.items.is_empty()
+}
+
+/// Borrow the items slice.
+@inline(always)
+pub fn FieldArray.items_view(a: FieldArray) -> [AmqpValue] {
+    a.items.view_of()
+}
+
+// ---------------------------------------------------------------------------
+// BitFlags packing / unpacking (LSB-first per AMQP 0-9-1 section 4.2.5.1)
+// ---------------------------------------------------------------------------
+
+/// Pack an arbitrary slice of AMQP boolean flags into LSB-first octets.
+///
+/// Consecutive `bit` fields are packed 8 per octet, starting at bit 0 (LSB).
+pub fn pack_bits_into(bits: [bool], mut out: std.bytes.Bytes) {
+    let n: u64 = bits.len()
+    let i: u64 = 0u64
+    while i < n {
+        let octet: u8 = 0u8
+        let bit: u8 = 0u8
+        while bit < 8u8 && i < n {
+            if bits[i] {
+                octet = octet | (1u8 << bit)
+            }
+            bit += 1u8
+            i += 1u64
+        }
+        out.push_byte(octet)
+    }
+}
+
+/// Pack a slice of boolean flags into an owned `Vec<u8>`.
+pub fn pack_bits(bits: [bool]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((bits.len() + 7u64) / 8u64)
+    pack_bits_into(bits, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unpack `count` LSB-first boolean flags from `raw` octets.
+pub fn unpack_bits(raw: [u8], count: u64) -> Vec<bool> fails { AmqpError } {
+    let needed: u64 = (count + 7u64) / 8u64
+    if raw.len() < needed {
+        fail .UnexpectedEof { offset: raw.len(), needed }
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let byte_idx: u64 = i >> 3u64
+        let bit_idx: u8 = (i & 7u64).to_u8()
+        out.push(((raw[byte_idx] >> bit_idx) & 1u8) != 0u8)
+        i += 1u64
+    }
+    out
+}
+
+/// Extract bit `idx` (`0..=7`, LSB-first) from a packed flags octet.
+@inline(always)
+pub fn bit_flag(octet: u8, idx: u8) -> bool {
+    ((octet >> idx) & 1u8) != 0u8
+}
+
+/// Ordered AMQP 0-9-1 bit-flags container (packs 8 bits per octet, LSB-first).
+@derive(Eq)
+pub struct BitFlags {
+    pub bits: Vec<bool>
+}
+
+/// Create an empty `BitFlags`.
+@inline(always)
+pub fn BitFlags.new() -> BitFlags {
+    BitFlags { bits: [] }
+}
+
+/// Append a boolean flag.
+@inline(always)
+pub fn BitFlags.push(mut bf: BitFlags, v: bool) {
+    bf.bits.push(v)
+}
+
+/// Number of boolean flags stored.
+@inline(always)
+pub fn BitFlags.len(bf: BitFlags) -> u64 {
+    bf.bits.len()
+}
+
+/// Read flag at `index`, returning `.None` if out of bounds.
+@inline(always)
+pub fn BitFlags.get(bf: BitFlags, index: u64) -> Option<bool> {
+    if index < bf.bits.len() {
+        .Some(bf.bits[index])
+    } else {
+        .None
+    }
+}
+
+/// Pack all flags LSB-first into `out`.
+@inline
+pub fn BitFlags.encode_into(bf: BitFlags, mut out: std.bytes.Bytes) {
+    pack_bits_into(bf.bits.view_of(), mut out)
+}
+
+/// Pack all flags LSB-first into an owned `Vec<u8>`.
+@inline
+pub fn BitFlags.to_bytes(bf: BitFlags) -> Vec<u8> {
+    pack_bits(bf.bits.view_of())
+}
+
+/// Unpack `count` LSB-first flags from `raw`.
+@inline
+pub fn BitFlags.from_bytes(raw: [u8], count: u64) -> BitFlags fails { AmqpError } {
+    BitFlags { bits: unpack_bits(raw, count)? }
+}
+
+/// Pack 1 boolean flag into a single AMQP bit octet.
+@inline(always)
+priv fn pack_bits1(b0: bool) -> u8 {
+    if b0 { 1u8 } else { 0u8 }
+}
+
+/// Pack 2 boolean flags (LSB-first) into a single AMQP bit octet.
+@inline(always)
+priv fn pack_bits2(b0: bool, b1: bool) -> u8 {
+    let v: u8 = 0u8
+    if b0 { v = v | 1u8 }
+    if b1 { v = v | 2u8 }
+    v
+}
+
+/// Pack 3 boolean flags (LSB-first) into a single AMQP bit octet.
+@inline(always)
+priv fn pack_bits3(b0: bool, b1: bool, b2: bool) -> u8 {
+    let v: u8 = 0u8
+    if b0 { v = v | 1u8 }
+    if b1 { v = v | 2u8 }
+    if b2 { v = v | 4u8 }
+    v
+}
+
+/// Pack 4 boolean flags (LSB-first) into a single AMQP bit octet.
+@inline(always)
+priv fn pack_bits4(b0: bool, b1: bool, b2: bool, b3: bool) -> u8 {
+    let v: u8 = 0u8
+    if b0 { v = v | 1u8 }
+    if b1 { v = v | 2u8 }
+    if b2 { v = v | 4u8 }
+    if b3 { v = v | 8u8 }
+    v
+}
+
+/// Pack 5 boolean flags (LSB-first) into a single AMQP bit octet.
+@inline(always)
+priv fn pack_bits5(b0: bool, b1: bool, b2: bool, b3: bool, b4: bool) -> u8 {
+    let v: u8 = 0u8
+    if b0 { v = v | 1u8 }
+    if b1 { v = v | 2u8 }
+    if b2 { v = v | 4u8 }
+    if b3 { v = v | 8u8 }
+    if b4 { v = v | 16u8 }
+    v
+}

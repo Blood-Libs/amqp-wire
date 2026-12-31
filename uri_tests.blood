@@ -1,0 +1,131 @@
+/// Tests for AMQP / AMQPS URI parsing, formatting round-trips, security/validation rules,
+/// and SASL PLAIN / AMQPLAIN payload generation (mirroring `amq-protocol-uri` & `auth.rs`).
+namespace amqp_wire
+
+test "uri_defaults_schemes_and_credentials" {
+    let d: AmqpUri = parse_uri("amqp://localhost")?
+    assert d == AmqpUri.default()
+    assert parse_uri("amqp://localhost/%2f")? == AmqpUri.default()
+    assert parse_uri("amqp://")? == AmqpUri.default()
+
+    let tls: AmqpUri = parse_uri("amqps://localhost/")?
+    assert tls.scheme == .Amqps
+    assert tls.port == 5671u16
+    assert tls.vhost == ""
+
+    // Explicit empty credentials
+    let e1: AmqpUri = parse_uri("amqp://:@localhost/")?
+    assert e1.userinfo.username == ""
+    assert e1.userinfo.password == ""
+    let e2: AmqpUri = parse_uri("amqp://user:@localhost/")?
+    assert e2.userinfo.username == "user"
+    assert e2.userinfo.password == ""
+
+    // Authority without host uses default localhost
+    let nh1: AmqpUri = parse_uri("amqp://user@")?
+    assert nh1.host == "localhost"
+    assert nh1.userinfo.username == "user"
+    assert nh1.userinfo.password == "guest"
+    let nh2: AmqpUri = parse_uri("amqp://:10000")?
+    assert nh2.host == "localhost"
+    assert nh2.port == 10000u16
+    let nh3: AmqpUri = parse_uri("amqp:///vhost")?
+    assert nh3.host == "localhost"
+    assert nh3.vhost == "vhost"
+}
+
+test "uri_percent_decoding_ipv6_and_query_params" {
+    let u: AmqpUri = parse_uri("amqp://user%61:%61pass@ho%61st:10000/v%2fhost")?
+    assert u.userinfo.username == "usera"
+    assert u.userinfo.password == "apass"
+    assert u.host == "hoast"
+    assert u.port == 10000u16
+    assert u.vhost == "v/host"
+
+    // IPv6 host + opaque vhost ".." + round-trip
+    let v6: AmqpUri = parse_uri("amqp://[::1]:5673/%2E%2E")?
+    assert v6.host == "::1"
+    assert v6.port == 5673u16
+    assert v6.vhost == ".."
+    assert parse_uri(v6.to_string())? == v6
+
+    // Full query params
+    let q: AmqpUri = parse_uri(
+        "amqps://admin:pass@127.0.0.1:5671/prod?heartbeat=42&frame_max=131072&channel_max=2047&connection_timeout=30000&auth_mechanism=external"
+    )?
+    assert q.scheme == .Amqps
+    assert q.host == "127.0.0.1"
+    assert q.port == 5671u16
+    assert q.vhost == "prod"
+    assert q.query.heartbeat == .Some(42u16)
+    assert q.query.frame_max == .Some(131_072u32)
+    assert q.query.channel_max == .Some(2047u16)
+    assert q.query.connection_timeout == .Some(30_000u64)
+    assert q.query.auth_mechanism == .Some(.External)
+    assert parse_uri(q.to_string())? == q
+
+    // connection_timeout=0 normalizes to None
+    let q0: AmqpUri = parse_uri("amqp://localhost/?connection_timeout=0")?
+    assert q0.query.connection_timeout == .None
+
+    // Whitespace cleanup & unescaped slashes in vhost
+    let ws: AmqpUri = parse_uri(" amqp://localhost/v\th\n")?
+    assert ws.vhost == "vh"
+    let sl: AmqpUri = parse_uri("amqp://localhost/a/b")?
+    assert sl.vhost == "a/b"
+}
+
+test "uri_security_refusals_and_no_credential_echo" {
+    let bad_uris: Vec<str> = [
+        "http://guest:s3cret@localhost/",
+        "amqp:guest:s3cret@localhost/",
+        "amqp://guest:s3cret@localhost/#frag",
+        "amqp://guest:s3cret@localhost:5672\\vhost",
+        "amqp://guest:s3cret@local host/",
+        "amqp://guest:s3cret@localhost:port/",
+        "amqp://guest:s3cret@localhost/v%00h",
+        "amqp://guest:s3cret@h%00st/",
+        "amqp://guest:s3cret%00@localhost/",
+        "amqp://guest:s3cret@localhost/?heartbeat=often",
+        "amqp://guest:s3cret@localhost/?auth_mechanism=unknown",
+    ]
+    let i: u64 = 0u64
+    while i < bad_uris.len() {
+        let res: Result<AmqpUri, AmqpError> = try parse_uri(bad_uris[i])
+        match res {
+            .Err(.InvalidUri { reason }) => assert !reason.contains("s3cret"),
+            _ => assert false,
+        }
+        i += 1u64
+    }
+
+    // NUL in password is allowed when auth_mechanism=amqplain
+    let amqplain_uri: AmqpUri = parse_uri("amqp://admin:se%00cret@localhost/?auth_mechanism=amqplain")?
+    assert amqplain_uri.query.auth_mechanism == .Some(.AmqPlain)
+
+    // vhost length 255 ok, 256 refused
+    let ok255: str = "amqp://localhost/"
+    ok255.push(std.text.repeat("a", 255u64))
+    let u255: AmqpUri = parse_uri(ok255)?
+    assert u255.vhost.len() == 255u64
+
+    let bad256: str = "amqp://localhost/"
+    bad256.push(std.text.repeat("a", 256u64))
+    let r256: Result<AmqpUri, AmqpError> = try parse_uri(bad256)
+    assert r256 is .Err(.InvalidUri { .. })
+}
+
+test "sasl_plain_and_amqplain_wire_vectors" {
+    let plain: Vec<u8> = sasl_plain_response(std.bytes.of_str("guest").view_of(), std.bytes.of_str("guest").view_of())?
+    assert plain == [0u8, 103u8, 117u8, 101u8, 115u8, 116u8, 0u8, 103u8, 117u8, 101u8, 115u8, 116u8]
+
+    let r_nul: Result<Vec<u8>, AmqpError> = try sasl_plain_response([117u8, 0u8, 115u8], [112u8])
+    assert r_nul == .Err(.NulInPlainCredentials)
+
+    // Matches amq-protocol/protocol/src/auth.rs::test_amqplain
+    let amqplain: Vec<u8> = sasl_amqplain_response(std.bytes.of_str("guest").view_of(), std.bytes.of_str("guest").view_of())?
+    assert amqplain == [
+        5u8, 76u8, 79u8, 71u8, 73u8, 78u8, 83u8, 0u8, 0u8, 0u8, 5u8, 103u8, 117u8, 101u8, 115u8, 116u8,
+        8u8, 80u8, 65u8, 83u8, 83u8, 87u8, 79u8, 82u8, 68u8, 83u8, 0u8, 0u8, 0u8, 5u8, 103u8, 117u8, 101u8, 115u8, 116u8,
+    ]
+}

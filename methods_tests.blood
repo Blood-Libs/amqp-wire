@@ -1,0 +1,394 @@
+/// Comprehensive tests covering all 8 AMQP 0-9-1 + RabbitMQ classes & methods,
+/// `BasicProperties` (all 14 flags + bitmask + continuation words), `ContentHeader`,
+/// `ConnectionTune.negotiate`, and `SoftError`/`HardError` reply codes.
+namespace amqp_wire
+
+priv fn round_trip_method(m: AmqpMethod) fails { AmqpError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_method(m, mut out)?
+    let r: Reader = Reader.new(out.view_of())
+    let decoded: AmqpMethod = decode_method(mut r)?
+    assert r.is_empty()
+    assert decoded == m
+    assert decoded.class_id() == m.class_id()
+    assert decoded.method_id() == m.method_id()
+}
+
+test "connection_class_all_14_methods" {
+    let props: FieldTable = FieldTable.new()
+    props.push("product", AmqpValue.long_string_str("RabbitMQ"))
+    props.push("version", AmqpValue.long_string_str("4.1.0"))
+    let caps: FieldTable = FieldTable.new()
+    caps.push("basic.nack", .Boolean(true))
+    caps.push("publisher_confirms", .Boolean(true))
+    props.push("capabilities", .FieldTable(move caps))
+
+    round_trip_method(.Connection(.Start(ConnectionStart {
+        version_major: 0u8,
+        version_minor: 9u8,
+        server_properties: props.clone(),
+        mechanisms: std.bytes.of_str("PLAIN AMQPLAIN"),
+        locales: std.bytes.of_str("en_US"),
+    })))?
+    round_trip_method(.Connection(.StartOk(ConnectionStartOk {
+        client_properties: props,
+        mechanism: "PLAIN",
+        response: [0u8, 103u8, 117u8, 101u8, 115u8, 116u8, 0u8, 103u8, 117u8, 101u8, 115u8, 116u8],
+        locale: "en_US",
+    })))?
+    round_trip_method(.Connection(.Secure(ConnectionSecure { challenge: [1u8, 2u8, 3u8] })))?
+    round_trip_method(.Connection(.SecureOk(ConnectionSecureOk { response: [4u8, 5u8] })))?
+    round_trip_method(.Connection(.Tune(ConnectionTune {
+        channel_max: 2047u16,
+        frame_max: 131_072u32,
+        heartbeat: 60u16,
+    })))?
+    round_trip_method(.Connection(.TuneOk(ConnectionTuneOk {
+        channel_max: 128u16,
+        frame_max: 65_536u32,
+        heartbeat: 30u16,
+    })))?
+    round_trip_method(.Connection(.Open(ConnectionOpen {
+        virtual_host: "/prod",
+        capabilities: "",
+        insist: true,
+    })))?
+    round_trip_method(.Connection(.OpenOk(ConnectionOpenOk { known_hosts: "" })))?
+    round_trip_method(.Connection(.Close(ConnectionClose {
+        reply_code: 320u16,
+        reply_text: "CONNECTION_FORCED",
+        class_id: 10u16,
+        method_id: 50u16,
+    })))?
+    round_trip_method(.Connection(.CloseOk))?
+    round_trip_method(.Connection(.Blocked(ConnectionBlocked { reason: "low on memory" })))?
+    round_trip_method(.Connection(.Unblocked))?
+    round_trip_method(.Connection(.UpdateSecret(ConnectionUpdateSecret {
+        new_secret: std.bytes.of_str("new-oauth-token"),
+        reason: "token refresh",
+    })))?
+    round_trip_method(.Connection(.UpdateSecretOk))?
+}
+
+test "connection_tune_negotiation_rules" {
+    let server: ConnectionTune = ConnectionTune {
+        channel_max: 2047u16,
+        frame_max: 131_072u32,
+        heartbeat: 60u16,
+    }
+    let ans: ConnectionTuneOk = server.negotiate(ConnectionTuneOk {
+        channel_max: 0u16,
+        frame_max: 1_048_576u32,
+        heartbeat: 10u16,
+    })
+    assert ans.channel_max == 2047u16
+    assert ans.frame_max == 131_072u32
+    assert ans.heartbeat == 10u16
+
+    // Wish below FRAME_MIN_SIZE (8192) raises to 8192 when server permits
+    let ans2: ConnectionTuneOk = server.negotiate(ConnectionTuneOk {
+        channel_max: 10u16,
+        frame_max: 100u32,
+        heartbeat: 0u16,
+    })
+    assert ans2.channel_max == 10u16
+    assert ans2.frame_max == FRAME_MIN_SIZE
+    assert ans2.heartbeat == 60u16
+
+    // Server offering below FRAME_MIN_SIZE is never exceeded
+    let small_server: ConnectionTune = ConnectionTune {
+        channel_max: 0u16,
+        frame_max: 4096u32,
+        heartbeat: 0u16,
+    }
+    let ans3: ConnectionTuneOk = small_server.negotiate(ConnectionTuneOk {
+        channel_max: 5u16,
+        frame_max: 16_384u32,
+        heartbeat: 20u16,
+    })
+    assert ans3.channel_max == 5u16
+    assert ans3.frame_max == 4096u32
+    assert ans3.heartbeat == 20u16
+}
+
+test "channel_and_access_classes_all_methods" {
+    round_trip_method(.Channel(.Open(ChannelOpen { out_of_band: "" })))?
+    round_trip_method(.Channel(.OpenOk(ChannelOpenOk { channel_id: [] })))?
+    round_trip_method(.Channel(.Flow(ChannelFlow { active: true })))?
+    round_trip_method(.Channel(.Flow(ChannelFlow { active: false })))?
+    round_trip_method(.Channel(.FlowOk(ChannelFlowOk { active: true })))?
+    round_trip_method(.Channel(.Close(ChannelClose {
+        reply_code: 404u16,
+        reply_text: "NOT_FOUND",
+        class_id: 50u16,
+        method_id: 10u16,
+    })))?
+    round_trip_method(.Channel(.CloseOk))?
+
+    round_trip_method(.Access(.Request(AccessRequest {
+        realm: "/data",
+        exclusive: false,
+        passive: true,
+        active: true,
+        write: true,
+        read: false,
+    })))?
+    round_trip_method(.Access(.RequestOk(AccessRequestOk { ticket: 1u16 })))?
+}
+
+test "exchange_class_all_8_methods_including_unbind_ok_51" {
+    let args: FieldTable = FieldTable.new()
+    args.push("alternate-exchange", AmqpValue.long_string_str("ae.unrouted"))
+
+    round_trip_method(.Exchange(.Declare(ExchangeDeclare {
+        ticket: 0u16,
+        exchange: "orders.topic",
+        kind: "topic",
+        passive: false,
+        durable: true,
+        auto_delete: false,
+        internal: false,
+        nowait: false,
+        arguments: args.clone(),
+    })))?
+    round_trip_method(.Exchange(.DeclareOk))?
+    round_trip_method(.Exchange(.Delete(ExchangeDelete {
+        ticket: 0u16,
+        exchange: "orders.old",
+        if_unused: true,
+        nowait: false,
+    })))?
+    round_trip_method(.Exchange(.DeleteOk))?
+    round_trip_method(.Exchange(.Bind(ExchangeBind {
+        ticket: 0u16,
+        destination: "audit.fanout",
+        source: "orders.topic",
+        routing_key: "order.*",
+        nowait: false,
+        arguments: args.clone(),
+    })))?
+    round_trip_method(.Exchange(.BindOk))?
+    round_trip_method(.Exchange(.Unbind(ExchangeUnbind {
+        ticket: 0u16,
+        destination: "audit.fanout",
+        source: "orders.topic",
+        routing_key: "order.*",
+        nowait: true,
+        arguments: args,
+    })))?
+
+    let unbind_ok: AmqpMethod = .Exchange(.UnbindOk)
+    assert unbind_ok.class_id() == 40u16
+    assert unbind_ok.method_id() == 51u16
+    round_trip_method(unbind_ok)?
+}
+
+test "queue_class_all_10_methods" {
+    let args: FieldTable = FieldTable.new()
+    args.push("x-dead-letter-exchange", AmqpValue.long_string_str("dlx"))
+    args.push("x-max-length", .LongUInt(10_000u32))
+    args.push("x-message-ttl", .LongInt(60_000i32))
+
+    round_trip_method(.Queue(.Declare(QueueDeclare {
+        ticket: 0u16,
+        queue: "orders.created",
+        passive: false,
+        durable: true,
+        exclusive: false,
+        auto_delete: false,
+        nowait: false,
+        arguments: args.clone(),
+    })))?
+    round_trip_method(.Queue(.DeclareOk(QueueDeclareOk {
+        queue: "orders.created",
+        message_count: 42u32,
+        consumer_count: 3u32,
+    })))?
+    round_trip_method(.Queue(.Bind(QueueBind {
+        ticket: 0u16,
+        queue: "orders.created",
+        exchange: "orders.topic",
+        routing_key: "order.created",
+        nowait: false,
+        arguments: FieldTable.new(),
+    })))?
+    round_trip_method(.Queue(.BindOk))?
+    round_trip_method(.Queue(.Purge(QueuePurge {
+        ticket: 0u16,
+        queue: "orders.created",
+        nowait: false,
+    })))?
+    round_trip_method(.Queue(.PurgeOk(QueuePurgeOk { message_count: 17u32 })))?
+    round_trip_method(.Queue(.Delete(QueueDelete {
+        ticket: 0u16,
+        queue: "orders.tmp",
+        if_unused: true,
+        if_empty: true,
+        nowait: false,
+    })))?
+    round_trip_method(.Queue(.DeleteOk(QueueDeleteOk { message_count: 0u32 })))?
+    round_trip_method(.Queue(.Unbind(QueueUnbind {
+        ticket: 0u16,
+        queue: "orders.created",
+        exchange: "orders.topic",
+        routing_key: "order.created",
+        arguments: args,
+    })))?
+    round_trip_method(.Queue(.UnbindOk))?
+}
+
+test "basic_confirm_tx_classes_all_methods" {
+    let args: FieldTable = FieldTable.new()
+    args.push("x-priority", .LongInt(5i32))
+
+    round_trip_method(.Basic(.Qos(BasicQos {
+        prefetch_size: 0u32,
+        prefetch_count: 250u16,
+        global: true,
+    })))?
+    round_trip_method(.Basic(.QosOk))?
+    round_trip_method(.Basic(.Consume(BasicConsume {
+        ticket: 0u16,
+        queue: "orders.created",
+        consumer_tag: "ctag-worker-01",
+        no_local: false,
+        no_ack: false,
+        exclusive: false,
+        nowait: false,
+        arguments: args,
+    })))?
+    round_trip_method(.Basic(.ConsumeOk(BasicConsumeOk { consumer_tag: "ctag-worker-01" })))?
+    round_trip_method(.Basic(.Cancel(BasicCancel { consumer_tag: "ctag-worker-01", nowait: true })))?
+    round_trip_method(.Basic(.CancelOk(BasicCancelOk { consumer_tag: "ctag-worker-01" })))?
+    round_trip_method(.Basic(.Publish(BasicPublish {
+        ticket: 0u16,
+        exchange: "orders.topic",
+        routing_key: "order.created",
+        mandatory: true,
+        immediate: false,
+    })))?
+    round_trip_method(.Basic(.Return(BasicReturn {
+        reply_code: 312u16,
+        reply_text: "NO_ROUTE",
+        exchange: "orders.topic",
+        routing_key: "order.orphan",
+    })))?
+    round_trip_method(.Basic(.Deliver(BasicDeliver {
+        consumer_tag: "ctag-worker-01",
+        delivery_tag: 9876543210u64,
+        redelivered: true,
+        exchange: "orders.topic",
+        routing_key: "order.created",
+    })))?
+    round_trip_method(.Basic(.Get(BasicGet { ticket: 0u16, queue: "jobs", no_ack: false })))?
+    round_trip_method(.Basic(.GetOk(BasicGetOk {
+        delivery_tag: 7u64,
+        redelivered: false,
+        exchange: "jobs.dx",
+        routing_key: "jobs",
+        message_count: 11u32,
+    })))?
+    round_trip_method(.Basic(.GetEmpty(BasicGetEmpty { cluster_id: "" })))?
+    round_trip_method(.Basic(.Ack(BasicAck { delivery_tag: 9876543210u64, multiple: true })))?
+    round_trip_method(.Basic(.Reject(BasicReject { delivery_tag: 42u64, requeue: false })))?
+    round_trip_method(.Basic(.RecoverAsync(BasicRecoverAsync { requeue: true })))?
+    round_trip_method(.Basic(.Recover(BasicRecover { requeue: true })))?
+    round_trip_method(.Basic(.RecoverOk))?
+    round_trip_method(.Basic(.Nack(BasicNack {
+        delivery_tag: 99u64,
+        multiple: true,
+        requeue: false,
+    })))?
+
+    round_trip_method(.Confirm(.Select(ConfirmSelect { nowait: false })))?
+    round_trip_method(.Confirm(.SelectOk))?
+
+    round_trip_method(.Tx(.Select))?
+    round_trip_method(.Tx(.SelectOk))?
+    round_trip_method(.Tx(.Commit))?
+    round_trip_method(.Tx(.CommitOk))?
+    round_trip_method(.Tx(.Rollback))?
+    round_trip_method(.Tx(.RollbackOk))?
+}
+
+test "basic_properties_all_14_flags_and_wire_vector" {
+    // Exact wire vector from amq-protocol/protocol/src/frame/generation.rs::generate_header_frame
+    let hdr_frame: Frame = .Header {
+        channel: 1u16,
+        header: ContentHeader.basic(5u64, BasicProperties.empty()),
+    }
+    let wire: Vec<u8> = encode_frame(hdr_frame)?
+    assert wire == [
+        2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 14u8,
+        0u8, 60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8,
+        0u8, 0u8, 206u8,
+    ]
+
+    // All 14 properties populated including nested RabbitMQ x-death headers
+    let death_entry: FieldTable = FieldTable.new()
+    death_entry.push("count", .LongLongInt(3i64))
+    death_entry.push("exchange", AmqpValue.long_string_str("orders.topic"))
+    death_entry.push("queue", AmqpValue.long_string_str("orders.created"))
+    death_entry.push("reason", AmqpValue.long_string_str("rejected"))
+    death_entry.push("time", .Timestamp(1735600000u64))
+
+    let x_death: FieldArray = FieldArray.new()
+    x_death.push(.FieldTable(move death_entry))
+
+    let hdrs: FieldTable = FieldTable.new()
+    hdrs.push("x-death", .FieldArray(move x_death))
+    hdrs.push("x-trace-id", AmqpValue.long_string_str("trace-9901"))
+
+    let full_props: BasicProperties = BasicProperties {
+        content_type: .Some("application/json"),
+        content_encoding: .Some("utf-8"),
+        headers: .Some(move hdrs),
+        delivery_mode: .Some(2u8),
+        priority: .Some(7u8),
+        correlation_id: .Some("corr-123"),
+        reply_to: .Some("amq.rabbitmq.reply-to"),
+        expiration: .Some("60000"),
+        message_id: .Some("msg-0001"),
+        timestamp: .Some(1735600123u64),
+        kind: .Some("order.created.v2"),
+        user_id: .Some("guest"),
+        app_id: .Some("checkout-svc"),
+        cluster_id: .Some("cluster-br-1"),
+    }
+    assert full_props.bitmask() == 0xFFFCu16
+
+    let full_hdr: ContentHeader = ContentHeader.basic(1024u64, full_props)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_content_header(full_hdr, mut out)?
+    let r: Reader = Reader.new(out.view_of())
+    let dec: ContentHeader = decode_content_header(mut r)?
+    assert r.is_empty()
+    assert dec == full_hdr
+}
+
+test "method_metadata_and_reply_error_codes" {
+    let pub_m: AmqpMethod = .Basic(.Publish(BasicPublish {
+        exchange: "ex",
+        routing_key: "rk",
+    }))
+    assert pub_m.has_content()
+    assert !pub_m.is_synchronous()
+    assert !pub_m.is_channel0_only()
+
+    let get_m: AmqpMethod = .Basic(.Get(BasicGet { queue: "q" }))
+    assert !get_m.has_content()
+    assert get_m.is_synchronous()
+
+    let open_m: AmqpMethod = .Connection(.Open(ConnectionOpen { virtual_host: "/" }))
+    assert open_m.is_channel0_only()
+    assert open_m.is_synchronous()
+
+    assert SoftError.from_code(404u16) == .Some(.NotFound)
+    assert SoftError.NotFound.code() == 404u16
+    assert SoftError.NotFound.name() == "NOT-FOUND"
+    assert HardError.from_code(501u16) == .Some(.FrameError)
+    assert HardError.FrameError.code() == 501u16
+    assert HardError.FrameError.name() == "FRAME-ERROR"
+    assert SoftError.from_code(200u16) == .None
+    assert HardError.from_code(200u16) == .None
+}

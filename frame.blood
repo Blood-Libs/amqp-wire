@@ -1,0 +1,392 @@
+/// AMQP 0-9-1 Protocol Header and streaming incremental wire framing
+/// (`Method`, `Header`, `Body`, `Heartbeat`, plus zero-copy `RawFrame` and `frame_len`).
+namespace amqp_wire
+
+/// Discriminator of an AMQP 0-9-1 wire frame.
+@derive(Copy, Eq, Show)
+pub enum FrameType {
+    ProtocolHeader
+    Method
+    Header
+    Body
+    Heartbeat
+}
+
+/// Decoded AMQP 0-9-1 wire frame.
+@derive(Eq)
+pub enum Frame {
+    /// 8-byte AMQP Protocol Header (`"AMQP\x00<major><minor><revision>"`).
+    ProtocolHeader(ProtocolVersion)
+    /// Frame type `1`: RPC method invocation on `channel`.
+    Method { channel: u16, method: AmqpMethod }
+    /// Frame type `2`: Content header carrying `BasicProperties` on `channel`.
+    Header { channel: u16, header: ContentHeader }
+    /// Frame type `3`: Raw content body chunk on `channel`.
+    Body { channel: u16, payload: Vec<u8> }
+    /// Frame type `8`: Heartbeat frame (`channel == 0` required by spec).
+    Heartbeat { channel: u16 }
+}
+
+/// Result of incremental streaming `parse_frame` over an input slice.
+@derive(Eq)
+pub enum ParseFrameResult {
+    /// More input bytes are needed before a complete frame can be decoded.
+    Incomplete { needed: u64 }
+    /// A complete frame was decoded, consuming `consumed` bytes from the input slice.
+    Complete { frame: Frame, consumed: u64 }
+}
+
+/// Result of zero-allocation `frame_len` wire length inspection.
+@derive(Copy, Eq, Show)
+pub enum FrameLenResult {
+    /// More bytes are needed to read the frame header or `"AMQP"` prefix.
+    Incomplete { needed: u64 }
+    /// Exact total wire length of the next frame (including header and `0xCE` frame-end).
+    Complete { len: u64 }
+}
+
+/// Zero-copy raw AMQP frame view (indices into the caller's `[u8]` buffer).
+@derive(Copy, Eq, Show)
+pub struct RawFrame {
+    pub frame_type: FrameType
+    pub channel: u16
+    pub payload_start: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+/// Result of streaming zero-copy `parse_raw_frame`.
+@derive(Copy, Eq, Show)
+pub enum ParseRawResult {
+    Incomplete { needed: u64 }
+    Complete { raw: RawFrame }
+}
+
+// ---------------------------------------------------------------------------
+// Frame helpers & channel-rule validation
+// ---------------------------------------------------------------------------
+
+/// Return the channel ID associated with `f` (`0` for `ProtocolHeader`).
+@inline(always)
+pub fn Frame.channel_id(f: Frame) -> u16 {
+    match f {
+        .ProtocolHeader(_) => 0u16,
+        .Method { channel, .. } => channel,
+        .Header { channel, .. } => channel,
+        .Body { channel, .. } => channel,
+        .Heartbeat { channel } => channel,
+    }
+}
+
+/// Check AMQP 0-9-1 channel rules and content header class rules without failing.
+///
+/// Mirrors `amq-protocol` `AMQPFrame::validate`:
+/// - `Connection` methods and `Heartbeat` frames are valid only on channel `0`.
+/// - All other methods, `Header`, and `Body` frames are forbidden on channel `0`.
+/// - `Header` frames must have `class_id == 60` (`Basic`).
+pub fn Frame.check_rule(f: Frame) -> Option<FrameRuleError> {
+    match f {
+        .ProtocolHeader(_) => .None,
+        .Method { channel, method } => {
+            let ch0_only: bool = method.is_channel0_only()
+            if ch0_only && channel != 0u16 {
+                .Some(.ConnectionMethodOnChannel { channel })
+            } else if !ch0_only && channel == 0u16 {
+                .Some(.MethodOnChannel0)
+            } else {
+                .None
+            }
+        },
+        .Header { channel, header } => {
+            if channel == 0u16 {
+                .Some(.ContentHeaderOnChannel0)
+            } else if header.class_id != CLASS_BASIC {
+                .Some(.ContentHeaderClass { class_id: header.class_id })
+            } else {
+                .None
+            }
+        },
+        .Body { channel, .. } => {
+            if channel == 0u16 {
+                .Some(.ContentBodyOnChannel0)
+            } else {
+                .None
+            }
+        },
+        .Heartbeat { channel } => {
+            if channel != 0u16 {
+                .Some(.HeartbeatOnChannel { channel })
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Validate AMQP 0-9-1 channel rules and content header class rules, failing on violation.
+pub fn Frame.validate(f: Frame) fails { AmqpError } {
+    if f.check_rule() is .Some(rule) {
+        fail .InvalidFrame { rule }
+    }
+}
+
+/// True iff `f` satisfies all AMQP 0-9-1 channel and header class rules.
+@inline(always)
+pub fn Frame.is_valid(f: Frame) -> bool {
+    f.check_rule().is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Protocol Header encode / parse
+// ---------------------------------------------------------------------------
+
+/// Append the 8-byte AMQP Protocol Header (`"AMQP\x00<maj><min><rev>"`) to `out`.
+@inline(always)
+pub fn encode_protocol_header_into(v: ProtocolVersion, mut out: std.bytes.Bytes) {
+    out.push_byte(65u8) // 'A'
+    out.push_byte(77u8) // 'M'
+    out.push_byte(81u8) // 'Q'
+    out.push_byte(80u8) // 'P'
+    out.push_byte(0u8)
+    out.push_byte(v.major)
+    out.push_byte(v.minor)
+    out.push_byte(v.revision)
+}
+
+/// Parse an 8-byte AMQP Protocol Header (`"AMQP\x00<maj><min><rev>"`).
+pub fn parse_protocol_header(input: [u8]) -> ProtocolVersion fails { AmqpError } {
+    if input.len() < PROTOCOL_HEADER_SIZE {
+        fail .UnexpectedEof { offset: input.len(), needed: PROTOCOL_HEADER_SIZE }
+    }
+    if input[0u64] != 65u8 || input[1u64] != 77u8 || input[2u64] != 81u8
+        || input[3u64] != 80u8 || input[4u64] != 0u8
+    {
+        fail .InvalidProtocolHeader
+    }
+    ProtocolVersion {
+        major: input[5u64],
+        minor: input[6u64],
+        revision: input[7u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation frame length peek (`frame_len`) & raw framing
+// ---------------------------------------------------------------------------
+
+/// Inspect the leading bytes of `input` to determine the total wire byte length of the next frame.
+///
+/// Never allocates. Protocol headers starting with `"AMQP"` always return `Complete { len: 8 }`.
+/// Normal frames read the 7-byte header and return `size + 8` (`FRAME_OVERHEAD`).
+pub fn frame_len(input: [u8]) -> FrameLenResult {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return .Incomplete { needed: FRAME_HEADER_SIZE }
+    }
+    // Check if prefix matches "AMQP" (`[65, 77, 81, 80]`)
+    if input[0u64] == 65u8 {
+        if n == 1u64 {
+            return .Incomplete { needed: 3u64 }
+        }
+        if input[1u64] == 77u8 {
+            if n == 2u64 {
+                return .Incomplete { needed: 2u64 }
+            }
+            if input[2u64] == 81u8 {
+                if n == 3u64 {
+                    return .Incomplete { needed: 1u64 }
+                }
+                if input[3u64] == 80u8 {
+                    return .Complete { len: PROTOCOL_HEADER_SIZE }
+                }
+            }
+        }
+    }
+    if n < FRAME_HEADER_SIZE {
+        return .Incomplete { needed: FRAME_HEADER_SIZE - n }
+    }
+    let payload_size: u64 = std.bytes.load_u32_be(input, 3u64).to_u64()
+    .Complete { len: payload_size + FRAME_OVERHEAD }
+}
+
+/// Streaming zero-copy raw frame parser: verifies frame type, payload bounds, and `0xCE` frame end.
+///
+/// Pass `max_frame_size = 0u64` for unbounded frame sizes.
+pub fn parse_raw_frame(input: [u8], max_frame_size: u64) -> ParseRawResult fails { AmqpError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return .Incomplete { needed: 1u64 }
+    }
+    let first: u8 = input[0u64]
+    if first == 65u8 {
+        // Protocol header: "AMQP\x00<maj><min><rev>"
+        if n >= 2u64 && input[1u64] != 77u8 { fail .InvalidProtocolHeader }
+        if n >= 3u64 && input[2u64] != 81u8 { fail .InvalidProtocolHeader }
+        if n >= 4u64 && input[3u64] != 80u8 { fail .InvalidProtocolHeader }
+        if n >= 5u64 && input[4u64] != 0u8 { fail .InvalidProtocolHeader }
+        if n < PROTOCOL_HEADER_SIZE {
+            return .Incomplete { needed: PROTOCOL_HEADER_SIZE - n }
+        }
+        return .Complete {
+            raw: RawFrame {
+                frame_type: .ProtocolHeader,
+                channel: 0u16,
+                payload_start: 5u64,
+                payload_len: 3u64,
+                consumed: PROTOCOL_HEADER_SIZE,
+            },
+        }
+    }
+    let frame_type: FrameType = match first {
+        1u8 => .Method,
+        2u8 => .Header,
+        3u8 => .Body,
+        8u8 => .Heartbeat,
+        _ => fail .InvalidFrameType { raw: first },
+    }
+    if n < FRAME_HEADER_SIZE {
+        return .Incomplete { needed: FRAME_HEADER_SIZE - n }
+    }
+    let channel: u16 = std.bytes.load_u16_be(input, 1u64)
+    let payload_len: u64 = std.bytes.load_u32_be(input, 3u64).to_u64()
+    let total_len: u64 = payload_len + FRAME_OVERHEAD
+    if max_frame_size > 0u64 && total_len > max_frame_size {
+        fail .FrameSizeExceeded { size: total_len, max: max_frame_size }
+    }
+    if n < total_len {
+        return .Incomplete { needed: total_len - n }
+    }
+    let end_byte: u8 = input[FRAME_HEADER_SIZE + payload_len]
+    if end_byte != FRAME_END {
+        fail .InvalidFrameEnd { expected: FRAME_END, found: end_byte }
+    }
+    .Complete {
+        raw: RawFrame {
+            frame_type,
+            channel,
+            payload_start: FRAME_HEADER_SIZE,
+            payload_len,
+            consumed: total_len,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming full Frame parser
+// ---------------------------------------------------------------------------
+
+/// Streaming incremental AMQP 0-9-1 frame decoder with optional `max_frame_size` (`0` = unlimited).
+///
+/// Strictly verifies the trailing `0xCE` frame-end marker and ensures zero trailing
+/// bytes inside `Method`, `Header`, and `Heartbeat` payloads. Frames violating channel
+/// rules still decode (call `frame.validate()` to inspect), matching `amq-protocol`.
+pub fn parse_frame_with_max(input: [u8], max_frame_size: u64) -> ParseFrameResult fails { AmqpError } {
+    let raw: RawFrame = match parse_raw_frame(input, max_frame_size)? {
+        .Incomplete { needed } => return .Incomplete { needed },
+        .Complete { raw } => raw,
+    }
+    let payload: [u8] = input[raw.payload_start..raw.payload_start + raw.payload_len]
+    match raw.frame_type {
+        .ProtocolHeader => {
+            let v: ProtocolVersion = ProtocolVersion {
+                major: payload[0u64],
+                minor: payload[1u64],
+                revision: payload[2u64],
+            }
+            .Complete { frame: .ProtocolHeader(v), consumed: raw.consumed }
+        },
+        .Method => {
+            let r: Reader = Reader.new(payload)
+            let method: AmqpMethod = decode_method(mut r)?
+            if !r.is_empty() {
+                fail .TrailingBytes { remaining: r.remaining() }
+            }
+            .Complete { frame: .Method { channel: raw.channel, method }, consumed: raw.consumed }
+        },
+        .Header => {
+            let r: Reader = Reader.new(payload)
+            let header: ContentHeader = decode_content_header(mut r)?
+            if !r.is_empty() {
+                fail .TrailingBytes { remaining: r.remaining() }
+            }
+            .Complete { frame: .Header { channel: raw.channel, header }, consumed: raw.consumed }
+        },
+        .Body => {
+            .Complete {
+                frame: .Body { channel: raw.channel, payload: payload.to_vec() },
+                consumed: raw.consumed,
+            }
+        },
+        .Heartbeat => {
+            if raw.payload_len != 0u64 {
+                fail .HeartbeatPayloadNotEmpty { len: raw.payload_len.to_u32() }
+            }
+            .Complete { frame: .Heartbeat { channel: raw.channel }, consumed: raw.consumed }
+        },
+    }
+}
+
+/// Streaming incremental AMQP 0-9-1 frame decoder (unbounded frame size).
+@inline
+pub fn parse_frame(input: [u8]) -> ParseFrameResult fails { AmqpError } {
+    parse_frame_with_max(input, 0u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass Frame serializer (reusable pre-allocated `std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Serialize `frame` directly into `out` in a single pass with in-place 4-byte length patching.
+///
+/// Validates channel rules via `Frame.validate` before writing (matching `amq-protocol::frame::gen_frame`).
+pub fn encode_frame_into(frame: Frame, mut out: std.bytes.Bytes) fails { AmqpError } {
+    frame.validate()?
+    match frame {
+        .ProtocolHeader(v) => encode_protocol_header_into(v, mut out),
+        .Heartbeat { .. } => {
+            out.push_byte(FRAME_HEARTBEAT)
+            out.push_u16_be(0u16)
+            out.push_u32_be(0u32)
+            out.push_byte(FRAME_END)
+        },
+        .Method { channel, method } => {
+            out.push_byte(FRAME_METHOD)
+            out.push_u16_be(channel)
+            let len_pos: u64 = out.len()
+            out.push_u32_be(0u32)
+            let start: u64 = out.len()
+            encode_method(method, mut out)?
+            let payload_len: u32 = check_u32_len(out.len() - start)?
+            patch_u32_be(mut out, len_pos, payload_len)
+            out.push_byte(FRAME_END)
+        },
+        .Header { channel, header } => {
+            out.push_byte(FRAME_HEADER)
+            out.push_u16_be(channel)
+            let len_pos: u64 = out.len()
+            out.push_u32_be(0u32)
+            let start: u64 = out.len()
+            encode_content_header(header, mut out)?
+            let payload_len: u32 = check_u32_len(out.len() - start)?
+            patch_u32_be(mut out, len_pos, payload_len)
+            out.push_byte(FRAME_END)
+        },
+        .Body { channel, payload } => {
+            let payload_len: u32 = check_u32_len(payload.len())?
+            out.push_byte(FRAME_BODY)
+            out.push_u16_be(channel)
+            out.push_u32_be(payload_len)
+            if payload.len() > 0u64 {
+                out.push_bytes(payload.view_of())
+            }
+            out.push_byte(FRAME_END)
+        },
+    }
+}
+
+/// Serialize `frame` into a freshly allocated `Vec<u8>`.
+pub fn encode_frame(frame: Frame) -> Vec<u8> fails { AmqpError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_frame_into(frame, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

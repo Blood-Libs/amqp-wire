@@ -1,0 +1,221 @@
+/// Tests for AMQP 0-9-1 Protocol Header, streaming incremental framing (`parse_frame`),
+/// `frame_len`, zero-copy `parse_raw_frame`, frame-end `0xCE`, channel rules, and error handling.
+namespace amqp_wire
+
+test "protocol_header_encode_decode_and_validation" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_protocol_header_into(ProtocolVersion.amqp_0_9_1(), mut out)
+    assert out.view_of() == [65u8, 77u8, 81u8, 80u8, 0u8, 0u8, 9u8, 1u8]
+
+    let v: ProtocolVersion = parse_protocol_header(out.view_of())?
+    assert v.is_0_9_1()
+
+    let parsed: ParseFrameResult = parse_frame(out.view_of())?
+    assert parsed == .Complete { frame: .ProtocolHeader(ProtocolVersion.amqp_0_9_1()), consumed: 8u64 }
+
+    // Partial protocol header returns Incomplete with exact needed count
+    assert parse_frame([65u8, 77u8])? == .Incomplete { needed: 6u64 }
+    assert parse_frame([65u8, 77u8, 81u8, 80u8, 0u8])? == .Incomplete { needed: 3u64 }
+
+    // Malformed protocol header fails immediately
+    let bad_hdr: Result<ParseFrameResult, AmqpError> = try parse_frame([65u8, 88u8, 89u8, 90u8, 0u8, 0u8, 9u8, 1u8])
+    assert bad_hdr == .Err(.InvalidProtocolHeader)
+}
+
+test "streaming_incremental_byte_by_byte_multi_frame" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_frame_into(.ProtocolHeader(ProtocolVersion.amqp_0_9_1()), mut stream)?
+    encode_frame_into(.Method {
+        channel: 1u16,
+        method: .Basic(.Publish(BasicPublish {
+            exchange: "events",
+            routing_key: "user.signup",
+            mandatory: true,
+            immediate: false,
+        })),
+    }, mut stream)?
+    encode_frame_into(.Header {
+        channel: 1u16,
+        header: ContentHeader.basic(11u64, BasicProperties {
+            content_type: .Some("text/plain"),
+            ..BasicProperties.empty()
+        }),
+    }, mut stream)?
+    encode_frame_into(.Body { channel: 1u16, payload: std.bytes.of_str("hello world") }, mut stream)?
+    encode_frame_into(.Heartbeat { channel: 0u16 }, mut stream)?
+
+    let bytes: [u8] = stream.view_of()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < bytes.len() {
+        // Test every incomplete prefix before the complete frame boundary
+        let full_res: ParseFrameResult = parse_frame(bytes[pos..bytes.len()])?
+        let consumed: u64 = match full_res {
+            .Complete { consumed, .. } => consumed,
+            .Incomplete { .. } => 0u64,
+        }
+        assert consumed > 0u64
+        let cut: u64 = 0u64
+        while cut < consumed {
+            let inc: ParseFrameResult = parse_frame(bytes[pos..pos + cut])?
+            assert inc is .Incomplete { .. }
+            cut += 1u64
+        }
+        pos += consumed
+        count += 1u64
+    }
+    assert pos == bytes.len()
+    assert count == 5u64
+}
+
+test "frame_len_zero_alloc_peek" {
+    // Body frame announcing 256 bytes -> 256 + 8 = 264
+    assert frame_len([3u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8]) == .Complete { len: 264u64 }
+    assert frame_len([3u8, 0u8, 1u8, 0u8, 0u8, 1u8]) == .Incomplete { needed: 1u64 }
+    assert frame_len([]) == .Incomplete { needed: 7u64 }
+    assert frame_len([65u8, 77u8, 81u8, 80u8]) == .Complete { len: 8u64 }
+    assert frame_len([65u8, 77u8]) == .Incomplete { needed: 2u64 }
+    // Largest u32 payload: u32::MAX + 8
+    assert frame_len([3u8, 0u8, 1u8, 255u8, 255u8, 255u8, 255u8]) == .Complete { len: 4_294_967_303u64 }
+}
+
+test "malformed_frame_end_heartbeat_trailing_and_max_size" {
+    // Wrong frame-end marker (0 instead of 0xCE = 206)
+    let r_end: Result<ParseFrameResult, AmqpError> = try parse_frame([8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert r_end == .Err(.InvalidFrameEnd { expected: 206u8, found: 0u8 })
+
+    // Heartbeat with non-zero payload
+    let r_hb: Result<ParseFrameResult, AmqpError> = try parse_frame([8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 7u8, 206u8])
+    assert r_hb == .Err(.HeartbeatPayloadNotEmpty { len: 1u32 })
+
+    // Unknown frame type (7)
+    let r_ty: Result<ParseFrameResult, AmqpError> = try parse_frame([7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 206u8])
+    assert r_ty == .Err(.InvalidFrameType { raw: 7u8 })
+
+    // Trailing byte inside a Method frame (tx.commit has 4 bytes payload, give 5)
+    let r_tr: Result<ParseFrameResult, AmqpError> = try parse_frame([
+        1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 5u8, 0u8, 90u8, 0u8, 20u8, 0xFFu8, 206u8,
+    ])
+    assert r_tr == .Err(.TrailingBytes { remaining: 1u64 })
+
+    // max_frame_size enforced before waiting for full body
+    let r_big: Result<ParseFrameResult, AmqpError> = try parse_frame_with_max(
+        [3u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8],
+        4096u64,
+    )
+    assert r_big == .Err(.FrameSizeExceeded { size: 65_544u64, max: 4096u64 })
+}
+
+test "frame_channel_rules_validate_and_encode_refusal" {
+    let conn_open: AmqpMethod = .Connection(.Open(ConnectionOpen { virtual_host: "/" }))
+    let q_decl: AmqpMethod = .Queue(.Declare(QueueDeclare { queue: "q", arguments: FieldTable.new() }))
+
+    let f_conn_ch5: Frame = .Method { channel: 5u16, method: conn_open }
+    assert f_conn_ch5.check_rule() == .Some(.ConnectionMethodOnChannel { channel: 5u16 })
+    assert FrameRuleError.ConnectionMethodOnChannel { channel: 5u16 }.hard_error().code() == 503u16
+    assert !f_conn_ch5.is_valid()
+
+    let f_q_ch0: Frame = .Method { channel: 0u16, method: q_decl }
+    assert f_q_ch0.check_rule() == .Some(.MethodOnChannel0)
+    assert FrameRuleError.MethodOnChannel0.hard_error().code() == 504u16
+
+    let f_hdr_ch0: Frame = .Header {
+        channel: 0u16,
+        header: ContentHeader.basic(0u64, BasicProperties.empty()),
+    }
+    assert f_hdr_ch0.check_rule() == .Some(.ContentHeaderOnChannel0)
+
+    let f_hdr_bad_cls: Frame = .Header {
+        channel: 1u16,
+        header: ContentHeader {
+            class_id: CLASS_QUEUE,
+            weight: 0u16,
+            body_size: 0u64,
+            properties: BasicProperties.empty(),
+        },
+    }
+    assert f_hdr_bad_cls.check_rule() == .Some(.ContentHeaderClass { class_id: 50u16 })
+    assert FrameRuleError.ContentHeaderClass { class_id: 50u16 }.hard_error().code() == 501u16
+
+    let f_body_ch0: Frame = .Body { channel: 0u16, payload: [1u8] }
+    assert f_body_ch0.check_rule() == .Some(.ContentBodyOnChannel0)
+
+    let f_hb_ch2: Frame = .Heartbeat { channel: 2u16 }
+    assert f_hb_ch2.check_rule() == .Some(.HeartbeatOnChannel { channel: 2u16 })
+    assert FrameRuleError.HeartbeatOnChannel { channel: 2u16 }.hard_error().code() == 501u16
+
+    // Encoding rejects invalid frames
+    let enc_res: Result<Vec<u8>, AmqpError> = try encode_frame(f_hb_ch2)
+    assert enc_res == .Err(.InvalidFrame { rule: .HeartbeatOnChannel { channel: 2u16 } })
+
+    // Parsing accepts invalid channel frames so callers can answer with connection.close
+    let parsed_hb: ParseFrameResult = parse_frame([8u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 206u8])?
+    assert parsed_hb == .Complete { frame: .Heartbeat { channel: 2u16 }, consumed: 8u64 }
+}
+
+test "raw_frame_zero_copy_inspection" {
+    let f: Frame = .Body { channel: 7u16, payload: std.bytes.of_str("zero-copy-body") }
+    let wire: Vec<u8> = encode_frame(f)?
+    let res: ParseRawResult = parse_raw_frame(wire.view_of(), 0u64)?
+    match res {
+        .Complete { raw } => {
+            assert raw.frame_type == .Body
+            assert raw.channel == 7u16
+            assert raw.payload_start == 7u64
+            assert raw.payload_len == 14u64
+            assert raw.consumed == 22u64
+            assert wire.view_of()[raw.payload_start..raw.payload_start + raw.payload_len]
+                == std.bytes.of_str("zero-copy-body").view_of()
+        },
+        .Incomplete { .. } => assert false,
+    }
+}
+
+test "queue_declare_30_byte_wire_vector_and_error_paths" {
+    // Matches amq-protocol/protocol/src/frame/parsing.rs::test_parse_declare_queue_frame (exact 30 bytes)
+    let f: Frame = .Method {
+        channel: 1u16,
+        method: .Queue(.Declare(QueueDeclare {
+            ticket: 0u16,
+            queue: "some_queue",
+            passive: true,
+            durable: true,
+            exclusive: true,
+            auto_delete: true,
+            nowait: true,
+            arguments: FieldTable.new(),
+        })),
+    }
+    let wire: Vec<u8> = encode_frame(f)?
+    assert wire.len() == 30u64
+    assert parse_frame(wire.view_of())? == .Complete { frame: f, consumed: 30u64 }
+
+    // Invalid class ID (999) inside method frame
+    let bad_cls: [u8; 12] = [1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 4u8, 3u8, 231u8, 0u8, 10u8, 206u8]
+    let r_cls: Result<ParseFrameResult, AmqpError> = try parse_frame(bad_cls)
+    assert r_cls == .Err(.InvalidClassId { class_id: 999u16 })
+
+    // Invalid method ID (99) inside known class Basic (60)
+    let bad_meth: [u8; 12] = [1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 4u8, 0u8, 60u8, 0u8, 99u8, 206u8]
+    let r_meth: Result<ParseFrameResult, AmqpError> = try parse_frame(bad_meth)
+    assert r_meth == .Err(.InvalidMethodId { class_id: 60u16, method_id: 99u16 })
+
+    // Invalid UTF-8 in ShortString
+    let bad_utf8: [u8; 3] = [2u8, 0xFFu8, 0xFEu8]
+    let r_utf8: Reader = Reader.new(bad_utf8)
+    let utf8_res: Result<str, AmqpError> = try r_utf8.read_short_string()
+    assert utf8_res == .Err(.InvalidUtf8)
+
+    // Property flags continuation word (bit 0 = 1 followed by 0x0000) decodes cleanly
+    let cont_hdr: [u8; 24] = [
+        2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 16u8,
+        0u8, 60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        206u8,
+    ]
+    let cont_res: ParseFrameResult = parse_frame(cont_hdr)?
+    assert cont_res == .Complete {
+        frame: .Header { channel: 1u16, header: ContentHeader.basic(0u64, BasicProperties.empty()) },
+        consumed: 24u64,
+    }
+}

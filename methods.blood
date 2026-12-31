@@ -1,0 +1,1440 @@
+/// Complete AMQP 0-9-1 + RabbitMQ extension classes and methods:
+/// - `Connection` (10): 14 methods (`Start`..`UpdateSecretOk`) + `Tune.negotiate`
+/// - `Channel` (20): 6 methods (`Open`..`CloseOk`)
+/// - `Access` (30): 2 methods (`Request`, `RequestOk`)
+/// - `Exchange` (40): 8 methods (`Declare`, `Delete`, `Bind`, `Unbind` + `*Ok`, note `UnbindOk = 51`)
+/// - `Queue` (50): 10 methods (`Declare`, `Bind`, `Purge`, `Delete`, `Unbind` + `*Ok`)
+/// - `Basic` (60): 18 methods (`Qos`..`Nack`)
+/// - `Confirm` (85, RabbitMQ): 2 methods (`Select`, `SelectOk`)
+/// - `Tx` (90): 6 methods (`Select`, `Commit`, `Rollback` + `*Ok`)
+namespace amqp_wire
+
+// ---------------------------------------------------------------------------
+// Connection (class 10)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ConnectionStart {
+    pub version_major: u8
+    pub version_minor: u8
+    pub server_properties: FieldTable
+    pub mechanisms: Vec<u8>
+    pub locales: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ConnectionStartOk {
+    pub client_properties: FieldTable
+    pub mechanism: str
+    pub response: Vec<u8>
+    pub locale: str
+}
+
+@derive(Eq)
+pub struct ConnectionSecure {
+    pub challenge: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ConnectionSecureOk {
+    pub response: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConnectionTune {
+    pub channel_max: u16
+    pub frame_max: u32
+    pub heartbeat: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConnectionTuneOk {
+    pub channel_max: u16
+    pub frame_max: u32
+    pub heartbeat: u16
+}
+
+@inline(always)
+priv fn lower_limit_u16(server: u16, client: u16) -> u16 {
+    if server == 0u16 {
+        client
+    } else if client == 0u16 {
+        server
+    } else if server < client {
+        server
+    } else {
+        client
+    }
+}
+
+@inline(always)
+priv fn lower_limit_u32(server: u32, client: u32) -> u32 {
+    if server == 0u32 {
+        client
+    } else if client == 0u32 {
+        server
+    } else if server < client {
+        server
+    } else {
+        client
+    }
+}
+
+/// Negotiate `connection.tune-ok` from server `Tune` offer and client `wishes`.
+///
+/// Mirrors RabbitMQ / `amq-protocol` rules: `0` means no limit, client `frame_max`
+/// wishes below `FRAME_MIN_SIZE` (`8192`) are raised to `FRAME_MIN_SIZE`, and the
+/// result never exceeds the server's non-zero offer.
+pub fn ConnectionTune.negotiate(server: ConnectionTune, wishes: ConnectionTuneOk) -> ConnectionTuneOk {
+    let client_frame: u32 = if wishes.frame_max == 0u32 {
+        0u32
+    } else if wishes.frame_max < FRAME_MIN_SIZE {
+        FRAME_MIN_SIZE
+    } else {
+        wishes.frame_max
+    }
+    ConnectionTuneOk {
+        channel_max: lower_limit_u16(server.channel_max, wishes.channel_max),
+        frame_max: lower_limit_u32(server.frame_max, client_frame),
+        heartbeat: lower_limit_u16(server.heartbeat, wishes.heartbeat),
+    }
+}
+
+@derive(Eq)
+pub struct ConnectionOpen {
+    pub virtual_host: str
+    pub capabilities: str = ""
+    pub insist: bool = false
+}
+
+@derive(Eq)
+pub struct ConnectionOpenOk {
+    pub known_hosts: str = ""
+}
+
+@derive(Eq)
+pub struct ConnectionClose {
+    pub reply_code: u16
+    pub reply_text: str
+    pub class_id: u16
+    pub method_id: u16
+}
+
+@derive(Eq)
+pub struct ConnectionBlocked {
+    pub reason: str
+}
+
+@derive(Eq)
+pub struct ConnectionUpdateSecret {
+    pub new_secret: Vec<u8>
+    pub reason: str
+}
+
+@derive(Eq)
+pub enum ConnectionMethod {
+    Start(ConnectionStart)
+    StartOk(ConnectionStartOk)
+    Secure(ConnectionSecure)
+    SecureOk(ConnectionSecureOk)
+    Tune(ConnectionTune)
+    TuneOk(ConnectionTuneOk)
+    Open(ConnectionOpen)
+    OpenOk(ConnectionOpenOk)
+    Close(ConnectionClose)
+    CloseOk
+    Blocked(ConnectionBlocked)
+    Unblocked
+    UpdateSecret(ConnectionUpdateSecret)
+    UpdateSecretOk
+}
+
+// ---------------------------------------------------------------------------
+// Channel (class 20)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ChannelOpen {
+    pub out_of_band: str = ""
+}
+
+@derive(Eq)
+pub struct ChannelOpenOk {
+    pub channel_id: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChannelFlow {
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChannelFlowOk {
+    pub active: bool
+}
+
+@derive(Eq)
+pub struct ChannelClose {
+    pub reply_code: u16
+    pub reply_text: str
+    pub class_id: u16
+    pub method_id: u16
+}
+
+@derive(Eq)
+pub enum ChannelMethod {
+    Open(ChannelOpen)
+    OpenOk(ChannelOpenOk)
+    Flow(ChannelFlow)
+    FlowOk(ChannelFlowOk)
+    Close(ChannelClose)
+    CloseOk
+}
+
+// ---------------------------------------------------------------------------
+// Access (class 30)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct AccessRequest {
+    pub realm: str
+    pub exclusive: bool = false
+    pub passive: bool = true
+    pub active: bool = true
+    pub write: bool = true
+    pub read: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct AccessRequestOk {
+    pub ticket: u16 = 1u16
+}
+
+@derive(Eq)
+pub enum AccessMethod {
+    Request(AccessRequest)
+    RequestOk(AccessRequestOk)
+}
+
+// ---------------------------------------------------------------------------
+// Exchange (class 40)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ExchangeDeclare {
+    pub ticket: u16 = 0u16
+    pub exchange: str
+    pub kind: str
+    pub passive: bool = false
+    pub durable: bool = false
+    pub auto_delete: bool = false
+    pub internal: bool = false
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub struct ExchangeDelete {
+    pub ticket: u16 = 0u16
+    pub exchange: str
+    pub if_unused: bool = false
+    pub nowait: bool = false
+}
+
+@derive(Eq)
+pub struct ExchangeBind {
+    pub ticket: u16 = 0u16
+    pub destination: str
+    pub source: str
+    pub routing_key: str
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub struct ExchangeUnbind {
+    pub ticket: u16 = 0u16
+    pub destination: str
+    pub source: str
+    pub routing_key: str
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub enum ExchangeMethod {
+    Declare(ExchangeDeclare)
+    DeclareOk
+    Delete(ExchangeDelete)
+    DeleteOk
+    Bind(ExchangeBind)
+    BindOk
+    Unbind(ExchangeUnbind)
+    UnbindOk
+}
+
+// ---------------------------------------------------------------------------
+// Queue (class 50)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct QueueDeclare {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub passive: bool = false
+    pub durable: bool = false
+    pub exclusive: bool = false
+    pub auto_delete: bool = false
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub struct QueueDeclareOk {
+    pub queue: str
+    pub message_count: u32
+    pub consumer_count: u32
+}
+
+@derive(Eq)
+pub struct QueueBind {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub exchange: str
+    pub routing_key: str
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub struct QueuePurge {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub nowait: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueuePurgeOk {
+    pub message_count: u32
+}
+
+@derive(Eq)
+pub struct QueueDelete {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub if_unused: bool = false
+    pub if_empty: bool = false
+    pub nowait: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueueDeleteOk {
+    pub message_count: u32
+}
+
+@derive(Eq)
+pub struct QueueUnbind {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub exchange: str
+    pub routing_key: str
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub enum QueueMethod {
+    Declare(QueueDeclare)
+    DeclareOk(QueueDeclareOk)
+    Bind(QueueBind)
+    BindOk
+    Purge(QueuePurge)
+    PurgeOk(QueuePurgeOk)
+    Delete(QueueDelete)
+    DeleteOk(QueueDeleteOk)
+    Unbind(QueueUnbind)
+    UnbindOk
+}
+
+// ---------------------------------------------------------------------------
+// Basic (class 60)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct BasicQos {
+    pub prefetch_size: u32 = 0u32
+    pub prefetch_count: u16 = 0u16
+    pub global: bool = false
+}
+
+@derive(Eq)
+pub struct BasicConsume {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub consumer_tag: str
+    pub no_local: bool = false
+    pub no_ack: bool = false
+    pub exclusive: bool = false
+    pub nowait: bool = false
+    pub arguments: FieldTable
+}
+
+@derive(Eq)
+pub struct BasicConsumeOk {
+    pub consumer_tag: str
+}
+
+@derive(Eq)
+pub struct BasicCancel {
+    pub consumer_tag: str
+    pub nowait: bool = false
+}
+
+@derive(Eq)
+pub struct BasicCancelOk {
+    pub consumer_tag: str
+}
+
+@derive(Eq)
+pub struct BasicPublish {
+    pub ticket: u16 = 0u16
+    pub exchange: str
+    pub routing_key: str
+    pub mandatory: bool = false
+    pub immediate: bool = false
+}
+
+@derive(Eq)
+pub struct BasicReturn {
+    pub reply_code: u16
+    pub reply_text: str
+    pub exchange: str
+    pub routing_key: str
+}
+
+@derive(Eq)
+pub struct BasicDeliver {
+    pub consumer_tag: str
+    pub delivery_tag: u64
+    pub redelivered: bool
+    pub exchange: str
+    pub routing_key: str
+}
+
+@derive(Eq)
+pub struct BasicGet {
+    pub ticket: u16 = 0u16
+    pub queue: str
+    pub no_ack: bool = false
+}
+
+@derive(Eq)
+pub struct BasicGetOk {
+    pub delivery_tag: u64
+    pub redelivered: bool
+    pub exchange: str
+    pub routing_key: str
+    pub message_count: u32
+}
+
+@derive(Eq)
+pub struct BasicGetEmpty {
+    pub cluster_id: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasicAck {
+    pub delivery_tag: u64
+    pub multiple: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasicReject {
+    pub delivery_tag: u64
+    pub requeue: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasicRecoverAsync {
+    pub requeue: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasicRecover {
+    pub requeue: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasicNack {
+    pub delivery_tag: u64
+    pub multiple: bool = false
+    pub requeue: bool = true
+}
+
+@derive(Eq)
+pub enum BasicMethod {
+    Qos(BasicQos)
+    QosOk
+    Consume(BasicConsume)
+    ConsumeOk(BasicConsumeOk)
+    Cancel(BasicCancel)
+    CancelOk(BasicCancelOk)
+    Publish(BasicPublish)
+    Return(BasicReturn)
+    Deliver(BasicDeliver)
+    Get(BasicGet)
+    GetOk(BasicGetOk)
+    GetEmpty(BasicGetEmpty)
+    Ack(BasicAck)
+    Reject(BasicReject)
+    RecoverAsync(BasicRecoverAsync)
+    Recover(BasicRecover)
+    RecoverOk
+    Nack(BasicNack)
+}
+
+// ---------------------------------------------------------------------------
+// Confirm (class 85 — RabbitMQ publisher confirms)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ConfirmSelect {
+    pub nowait: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmMethod {
+    Select(ConfirmSelect)
+    SelectOk
+}
+
+// ---------------------------------------------------------------------------
+// Tx (class 90 — AMQP local transactions)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TxMethod {
+    Select
+    SelectOk
+    Commit
+    CommitOk
+    Rollback
+    RollbackOk
+}
+
+// ---------------------------------------------------------------------------
+// Top-level AmqpMethod (tagged by AMQP Class)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum AmqpMethod {
+    Connection(ConnectionMethod)
+    Channel(ChannelMethod)
+    Access(AccessMethod)
+    Exchange(ExchangeMethod)
+    Queue(QueueMethod)
+    Basic(BasicMethod)
+    Confirm(ConfirmMethod)
+    Tx(TxMethod)
+}
+
+/// Return the 16-bit AMQP class ID for `m`.
+@inline(always)
+pub fn AmqpMethod.class_id(m: AmqpMethod) -> u16 {
+    match m {
+        .Connection(_) => CLASS_CONNECTION,
+        .Channel(_) => CLASS_CHANNEL,
+        .Access(_) => CLASS_ACCESS,
+        .Exchange(_) => CLASS_EXCHANGE,
+        .Queue(_) => CLASS_QUEUE,
+        .Basic(_) => CLASS_BASIC,
+        .Confirm(_) => CLASS_CONFIRM,
+        .Tx(_) => CLASS_TX,
+    }
+}
+
+/// Return the 16-bit AMQP method ID for `m`.
+pub fn AmqpMethod.method_id(m: AmqpMethod) -> u16 {
+    match m {
+        .Connection(cm) => match cm {
+            .Start(_) => 10u16,
+            .StartOk(_) => 11u16,
+            .Secure(_) => 20u16,
+            .SecureOk(_) => 21u16,
+            .Tune(_) => 30u16,
+            .TuneOk(_) => 31u16,
+            .Open(_) => 40u16,
+            .OpenOk(_) => 41u16,
+            .Close(_) => 50u16,
+            .CloseOk => 51u16,
+            .Blocked(_) => 60u16,
+            .Unblocked => 61u16,
+            .UpdateSecret(_) => 70u16,
+            .UpdateSecretOk => 71u16,
+        },
+        .Channel(ch) => match ch {
+            .Open(_) => 10u16,
+            .OpenOk(_) => 11u16,
+            .Flow(_) => 20u16,
+            .FlowOk(_) => 21u16,
+            .Close(_) => 40u16,
+            .CloseOk => 41u16,
+        },
+        .Access(ac) => match ac {
+            .Request(_) => 10u16,
+            .RequestOk(_) => 11u16,
+        },
+        .Exchange(ex) => match ex {
+            .Declare(_) => 10u16,
+            .DeclareOk => 11u16,
+            .Delete(_) => 20u16,
+            .DeleteOk => 21u16,
+            .Bind(_) => 30u16,
+            .BindOk => 31u16,
+            .Unbind(_) => 40u16,
+            .UnbindOk => 51u16,
+        },
+        .Queue(q) => match q {
+            .Declare(_) => 10u16,
+            .DeclareOk(_) => 11u16,
+            .Bind(_) => 20u16,
+            .BindOk => 21u16,
+            .Purge(_) => 30u16,
+            .PurgeOk(_) => 31u16,
+            .Delete(_) => 40u16,
+            .DeleteOk(_) => 41u16,
+            .Unbind(_) => 50u16,
+            .UnbindOk => 51u16,
+        },
+        .Basic(b) => match b {
+            .Qos(_) => 10u16,
+            .QosOk => 11u16,
+            .Consume(_) => 20u16,
+            .ConsumeOk(_) => 21u16,
+            .Cancel(_) => 30u16,
+            .CancelOk(_) => 31u16,
+            .Publish(_) => 40u16,
+            .Return(_) => 50u16,
+            .Deliver(_) => 60u16,
+            .Get(_) => 70u16,
+            .GetOk(_) => 71u16,
+            .GetEmpty(_) => 72u16,
+            .Ack(_) => 80u16,
+            .Reject(_) => 90u16,
+            .RecoverAsync(_) => 100u16,
+            .Recover(_) => 110u16,
+            .RecoverOk => 111u16,
+            .Nack(_) => 120u16,
+        },
+        .Confirm(cf) => match cf {
+            .Select(_) => 10u16,
+            .SelectOk => 11u16,
+        },
+        .Tx(t) => match t {
+            .Select => 10u16,
+            .SelectOk => 11u16,
+            .Commit => 20u16,
+            .CommitOk => 21u16,
+            .Rollback => 30u16,
+            .RollbackOk => 31u16,
+        },
+    }
+}
+
+/// True iff this method must only be sent on channel `0` (`Connection` class).
+@inline(always)
+pub fn AmqpMethod.is_channel0_only(m: AmqpMethod) -> bool {
+    m is .Connection(_)
+}
+
+/// True iff a Content Header + Content Body sequence follows this method frame.
+@inline(always)
+pub fn AmqpMethod.has_content(m: AmqpMethod) -> bool {
+    match m {
+        .Basic(b) => match b {
+            .Publish(_) | .Return(_) | .Deliver(_) | .GetOk(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True iff AMQP 0-9-1 marks this method as synchronous (expects a `-ok` reply).
+pub fn AmqpMethod.is_synchronous(m: AmqpMethod) -> bool {
+    match m {
+        .Connection(cm) => match cm {
+            .Start(_) | .Secure(_) | .Tune(_) | .Open(_) | .Close(_) | .UpdateSecret(_) => true,
+            _ => false,
+        },
+        .Channel(ch) => match ch {
+            .Open(_) | .Flow(_) | .Close(_) => true,
+            _ => false,
+        },
+        .Access(ac) => ac is .Request(_),
+        .Exchange(ex) => match ex {
+            .Declare(_) | .Delete(_) | .Bind(_) | .Unbind(_) => true,
+            _ => false,
+        },
+        .Queue(q) => match q {
+            .Declare(_) | .Bind(_) | .Purge(_) | .Delete(_) | .Unbind(_) => true,
+            _ => false,
+        },
+        .Basic(b) => match b {
+            .Qos(_) | .Consume(_) | .Cancel(_) | .Get(_) | .Recover(_) => true,
+            _ => false,
+        },
+        .Confirm(cf) => cf is .Select(_),
+        .Tx(t) => match t {
+            .Select | .Commit | .Rollback => true,
+            _ => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method Decode
+// ---------------------------------------------------------------------------
+
+priv fn decode_connection_method(mut r: Reader, method_id: u16) -> ConnectionMethod fails { AmqpError } {
+    match method_id {
+        10u16 => {
+            let version_major: u8 = r.read_u8()?
+            let version_minor: u8 = r.read_u8()?
+            let server_properties: FieldTable = r.read_field_table()?
+            let mechanisms: Vec<u8> = r.read_long_string()?
+            let locales: Vec<u8> = r.read_long_string()?
+            .Start(ConnectionStart { version_major, version_minor, server_properties, mechanisms, locales })
+        },
+        11u16 => {
+            let client_properties: FieldTable = r.read_field_table()?
+            let mechanism: str = r.read_short_string()?
+            let response: Vec<u8> = r.read_long_string()?
+            let locale: str = r.read_short_string()?
+            .StartOk(ConnectionStartOk { client_properties, mechanism, response, locale })
+        },
+        20u16 => .Secure(ConnectionSecure { challenge: r.read_long_string()? }),
+        21u16 => .SecureOk(ConnectionSecureOk { response: r.read_long_string()? }),
+        30u16 => {
+            let channel_max: u16 = r.read_u16_be()?
+            let frame_max: u32 = r.read_u32_be()?
+            let heartbeat: u16 = r.read_u16_be()?
+            .Tune(ConnectionTune { channel_max, frame_max, heartbeat })
+        },
+        31u16 => {
+            let channel_max: u16 = r.read_u16_be()?
+            let frame_max: u32 = r.read_u32_be()?
+            let heartbeat: u16 = r.read_u16_be()?
+            .TuneOk(ConnectionTuneOk { channel_max, frame_max, heartbeat })
+        },
+        40u16 => {
+            let virtual_host: str = r.read_short_string()?
+            let capabilities: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Open(ConnectionOpen { virtual_host, capabilities, insist: bit_flag(flags, 0u8) })
+        },
+        41u16 => .OpenOk(ConnectionOpenOk { known_hosts: r.read_short_string()? }),
+        50u16 => {
+            let reply_code: u16 = r.read_u16_be()?
+            let reply_text: str = r.read_short_string()?
+            let class_id: u16 = r.read_u16_be()?
+            let method_id_f: u16 = r.read_u16_be()?
+            .Close(ConnectionClose { reply_code, reply_text, class_id, method_id: method_id_f })
+        },
+        51u16 => .CloseOk,
+        60u16 => .Blocked(ConnectionBlocked { reason: r.read_short_string()? }),
+        61u16 => .Unblocked,
+        70u16 => {
+            let new_secret: Vec<u8> = r.read_long_string()?
+            let reason: str = r.read_short_string()?
+            .UpdateSecret(ConnectionUpdateSecret { new_secret, reason })
+        },
+        71u16 => .UpdateSecretOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_CONNECTION, method_id },
+    }
+}
+
+priv fn decode_channel_method(mut r: Reader, method_id: u16) -> ChannelMethod fails { AmqpError } {
+    match method_id {
+        10u16 => .Open(ChannelOpen { out_of_band: r.read_short_string()? }),
+        11u16 => .OpenOk(ChannelOpenOk { channel_id: r.read_long_string()? }),
+        20u16 => .Flow(ChannelFlow { active: bit_flag(r.read_u8()?, 0u8) }),
+        21u16 => .FlowOk(ChannelFlowOk { active: bit_flag(r.read_u8()?, 0u8) }),
+        40u16 => {
+            let reply_code: u16 = r.read_u16_be()?
+            let reply_text: str = r.read_short_string()?
+            let class_id: u16 = r.read_u16_be()?
+            let method_id_f: u16 = r.read_u16_be()?
+            .Close(ChannelClose { reply_code, reply_text, class_id, method_id: method_id_f })
+        },
+        41u16 => .CloseOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_CHANNEL, method_id },
+    }
+}
+
+priv fn decode_access_method(mut r: Reader, method_id: u16) -> AccessMethod fails { AmqpError } {
+    match method_id {
+        10u16 => {
+            let realm: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Request(AccessRequest {
+                realm,
+                exclusive: bit_flag(flags, 0u8),
+                passive: bit_flag(flags, 1u8),
+                active: bit_flag(flags, 2u8),
+                write: bit_flag(flags, 3u8),
+                read: bit_flag(flags, 4u8),
+            })
+        },
+        11u16 => .RequestOk(AccessRequestOk { ticket: r.read_u16_be()? }),
+        _ => fail .InvalidMethodId { class_id: CLASS_ACCESS, method_id },
+    }
+}
+
+priv fn decode_exchange_method(mut r: Reader, method_id: u16) -> ExchangeMethod fails { AmqpError } {
+    match method_id {
+        10u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let exchange: str = r.read_short_string()?
+            let kind: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Declare(ExchangeDeclare {
+                ticket,
+                exchange,
+                kind,
+                passive: bit_flag(flags, 0u8),
+                durable: bit_flag(flags, 1u8),
+                auto_delete: bit_flag(flags, 2u8),
+                internal: bit_flag(flags, 3u8),
+                nowait: bit_flag(flags, 4u8),
+                arguments,
+            })
+        },
+        11u16 => .DeclareOk,
+        20u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let exchange: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Delete(ExchangeDelete {
+                ticket,
+                exchange,
+                if_unused: bit_flag(flags, 0u8),
+                nowait: bit_flag(flags, 1u8),
+            })
+        },
+        21u16 => .DeleteOk,
+        30u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let destination: str = r.read_short_string()?
+            let source: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Bind(ExchangeBind {
+                ticket,
+                destination,
+                source,
+                routing_key,
+                nowait: bit_flag(flags, 0u8),
+                arguments,
+            })
+        },
+        31u16 => .BindOk,
+        40u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let destination: str = r.read_short_string()?
+            let source: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Unbind(ExchangeUnbind {
+                ticket,
+                destination,
+                source,
+                routing_key,
+                nowait: bit_flag(flags, 0u8),
+                arguments,
+            })
+        },
+        51u16 => .UnbindOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_EXCHANGE, method_id },
+    }
+}
+
+priv fn decode_queue_method(mut r: Reader, method_id: u16) -> QueueMethod fails { AmqpError } {
+    match method_id {
+        10u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Declare(QueueDeclare {
+                ticket,
+                queue,
+                passive: bit_flag(flags, 0u8),
+                durable: bit_flag(flags, 1u8),
+                exclusive: bit_flag(flags, 2u8),
+                auto_delete: bit_flag(flags, 3u8),
+                nowait: bit_flag(flags, 4u8),
+                arguments,
+            })
+        },
+        11u16 => {
+            let queue: str = r.read_short_string()?
+            let message_count: u32 = r.read_u32_be()?
+            let consumer_count: u32 = r.read_u32_be()?
+            .DeclareOk(QueueDeclareOk { queue, message_count, consumer_count })
+        },
+        20u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Bind(QueueBind {
+                ticket,
+                queue,
+                exchange,
+                routing_key,
+                nowait: bit_flag(flags, 0u8),
+                arguments,
+            })
+        },
+        21u16 => .BindOk,
+        30u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Purge(QueuePurge { ticket, queue, nowait: bit_flag(flags, 0u8) })
+        },
+        31u16 => .PurgeOk(QueuePurgeOk { message_count: r.read_u32_be()? }),
+        40u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Delete(QueueDelete {
+                ticket,
+                queue,
+                if_unused: bit_flag(flags, 0u8),
+                if_empty: bit_flag(flags, 1u8),
+                nowait: bit_flag(flags, 2u8),
+            })
+        },
+        41u16 => .DeleteOk(QueueDeleteOk { message_count: r.read_u32_be()? }),
+        50u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Unbind(QueueUnbind { ticket, queue, exchange, routing_key, arguments })
+        },
+        51u16 => .UnbindOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_QUEUE, method_id },
+    }
+}
+
+priv fn decode_basic_method(mut r: Reader, method_id: u16) -> BasicMethod fails { AmqpError } {
+    match method_id {
+        10u16 => {
+            let prefetch_size: u32 = r.read_u32_be()?
+            let prefetch_count: u16 = r.read_u16_be()?
+            let flags: u8 = r.read_u8()?
+            .Qos(BasicQos { prefetch_size, prefetch_count, global: bit_flag(flags, 0u8) })
+        },
+        11u16 => .QosOk,
+        20u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let consumer_tag: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            let arguments: FieldTable = r.read_field_table()?
+            .Consume(BasicConsume {
+                ticket,
+                queue,
+                consumer_tag,
+                no_local: bit_flag(flags, 0u8),
+                no_ack: bit_flag(flags, 1u8),
+                exclusive: bit_flag(flags, 2u8),
+                nowait: bit_flag(flags, 3u8),
+                arguments,
+            })
+        },
+        21u16 => .ConsumeOk(BasicConsumeOk { consumer_tag: r.read_short_string()? }),
+        30u16 => {
+            let consumer_tag: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Cancel(BasicCancel { consumer_tag, nowait: bit_flag(flags, 0u8) })
+        },
+        31u16 => .CancelOk(BasicCancelOk { consumer_tag: r.read_short_string()? }),
+        40u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Publish(BasicPublish {
+                ticket,
+                exchange,
+                routing_key,
+                mandatory: bit_flag(flags, 0u8),
+                immediate: bit_flag(flags, 1u8),
+            })
+        },
+        50u16 => {
+            let reply_code: u16 = r.read_u16_be()?
+            let reply_text: str = r.read_short_string()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            .Return(BasicReturn { reply_code, reply_text, exchange, routing_key })
+        },
+        60u16 => {
+            let consumer_tag: str = r.read_short_string()?
+            let delivery_tag: u64 = r.read_u64_be()?
+            let flags: u8 = r.read_u8()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            .Deliver(BasicDeliver {
+                consumer_tag,
+                delivery_tag,
+                redelivered: bit_flag(flags, 0u8),
+                exchange,
+                routing_key,
+            })
+        },
+        70u16 => {
+            let ticket: u16 = r.read_u16_be()?
+            let queue: str = r.read_short_string()?
+            let flags: u8 = r.read_u8()?
+            .Get(BasicGet { ticket, queue, no_ack: bit_flag(flags, 0u8) })
+        },
+        71u16 => {
+            let delivery_tag: u64 = r.read_u64_be()?
+            let flags: u8 = r.read_u8()?
+            let exchange: str = r.read_short_string()?
+            let routing_key: str = r.read_short_string()?
+            let message_count: u32 = r.read_u32_be()?
+            .GetOk(BasicGetOk {
+                delivery_tag,
+                redelivered: bit_flag(flags, 0u8),
+                exchange,
+                routing_key,
+                message_count,
+            })
+        },
+        72u16 => .GetEmpty(BasicGetEmpty { cluster_id: r.read_short_string()? }),
+        80u16 => {
+            let delivery_tag: u64 = r.read_u64_be()?
+            let flags: u8 = r.read_u8()?
+            .Ack(BasicAck { delivery_tag, multiple: bit_flag(flags, 0u8) })
+        },
+        90u16 => {
+            let delivery_tag: u64 = r.read_u64_be()?
+            let flags: u8 = r.read_u8()?
+            .Reject(BasicReject { delivery_tag, requeue: bit_flag(flags, 0u8) })
+        },
+        100u16 => .RecoverAsync(BasicRecoverAsync { requeue: bit_flag(r.read_u8()?, 0u8) }),
+        110u16 => .Recover(BasicRecover { requeue: bit_flag(r.read_u8()?, 0u8) }),
+        111u16 => .RecoverOk,
+        120u16 => {
+            let delivery_tag: u64 = r.read_u64_be()?
+            let flags: u8 = r.read_u8()?
+            .Nack(BasicNack {
+                delivery_tag,
+                multiple: bit_flag(flags, 0u8),
+                requeue: bit_flag(flags, 1u8),
+            })
+        },
+        _ => fail .InvalidMethodId { class_id: CLASS_BASIC, method_id },
+    }
+}
+
+priv fn decode_confirm_method(mut r: Reader, method_id: u16) -> ConfirmMethod fails { AmqpError } {
+    match method_id {
+        10u16 => .Select(ConfirmSelect { nowait: bit_flag(r.read_u8()?, 0u8) }),
+        11u16 => .SelectOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_CONFIRM, method_id },
+    }
+}
+
+priv fn decode_tx_method(method_id: u16) -> TxMethod fails { AmqpError } {
+    match method_id {
+        10u16 => .Select,
+        11u16 => .SelectOk,
+        20u16 => .Commit,
+        21u16 => .CommitOk,
+        30u16 => .Rollback,
+        31u16 => .RollbackOk,
+        _ => fail .InvalidMethodId { class_id: CLASS_TX, method_id },
+    }
+}
+
+/// Decode an AMQP Method frame payload (`class_id: u16`, `method_id: u16`, arguments).
+pub fn decode_method(mut r: Reader) -> AmqpMethod fails { AmqpError } {
+    let class_id: u16 = r.read_u16_be()?
+    let method_id: u16 = r.read_u16_be()?
+    match class_id {
+        10u16 => .Connection(decode_connection_method(mut r, method_id)?),
+        20u16 => .Channel(decode_channel_method(mut r, method_id)?),
+        30u16 => .Access(decode_access_method(mut r, method_id)?),
+        40u16 => .Exchange(decode_exchange_method(mut r, method_id)?),
+        50u16 => .Queue(decode_queue_method(mut r, method_id)?),
+        60u16 => .Basic(decode_basic_method(mut r, method_id)?),
+        85u16 => .Confirm(decode_confirm_method(mut r, method_id)?),
+        90u16 => .Tx(decode_tx_method(method_id)?),
+        _ => fail .InvalidClassId { class_id },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method Encode
+// ---------------------------------------------------------------------------
+
+priv fn encode_connection_method(cm: ConnectionMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_CONNECTION)
+    match cm {
+        .Start(m) => {
+            out.push_u16_be(10u16)
+            out.push_byte(m.version_major)
+            out.push_byte(m.version_minor)
+            encode_field_table(m.server_properties, mut out)?
+            encode_long_bytes(m.mechanisms.view_of(), mut out)?
+            encode_long_bytes(m.locales.view_of(), mut out)?
+        },
+        .StartOk(m) => {
+            out.push_u16_be(11u16)
+            encode_field_table(m.client_properties, mut out)?
+            encode_short_string(m.mechanism, mut out)?
+            encode_long_bytes(m.response.view_of(), mut out)?
+            encode_short_string(m.locale, mut out)?
+        },
+        .Secure(m) => {
+            out.push_u16_be(20u16)
+            encode_long_bytes(m.challenge.view_of(), mut out)?
+        },
+        .SecureOk(m) => {
+            out.push_u16_be(21u16)
+            encode_long_bytes(m.response.view_of(), mut out)?
+        },
+        .Tune(m) => {
+            out.push_u16_be(30u16)
+            out.push_u16_be(m.channel_max)
+            out.push_u32_be(m.frame_max)
+            out.push_u16_be(m.heartbeat)
+        },
+        .TuneOk(m) => {
+            out.push_u16_be(31u16)
+            out.push_u16_be(m.channel_max)
+            out.push_u32_be(m.frame_max)
+            out.push_u16_be(m.heartbeat)
+        },
+        .Open(m) => {
+            out.push_u16_be(40u16)
+            encode_short_string(m.virtual_host, mut out)?
+            encode_short_string(m.capabilities, mut out)?
+            out.push_byte(pack_bits1(m.insist))
+        },
+        .OpenOk(m) => {
+            out.push_u16_be(41u16)
+            encode_short_string(m.known_hosts, mut out)?
+        },
+        .Close(m) => {
+            out.push_u16_be(50u16)
+            out.push_u16_be(m.reply_code)
+            encode_short_string(m.reply_text, mut out)?
+            out.push_u16_be(m.class_id)
+            out.push_u16_be(m.method_id)
+        },
+        .CloseOk => out.push_u16_be(51u16),
+        .Blocked(m) => {
+            out.push_u16_be(60u16)
+            encode_short_string(m.reason, mut out)?
+        },
+        .Unblocked => out.push_u16_be(61u16),
+        .UpdateSecret(m) => {
+            out.push_u16_be(70u16)
+            encode_long_bytes(m.new_secret.view_of(), mut out)?
+            encode_short_string(m.reason, mut out)?
+        },
+        .UpdateSecretOk => out.push_u16_be(71u16),
+    }
+}
+
+priv fn encode_channel_method(ch: ChannelMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_CHANNEL)
+    match ch {
+        .Open(m) => {
+            out.push_u16_be(10u16)
+            encode_short_string(m.out_of_band, mut out)?
+        },
+        .OpenOk(m) => {
+            out.push_u16_be(11u16)
+            encode_long_bytes(m.channel_id.view_of(), mut out)?
+        },
+        .Flow(m) => {
+            out.push_u16_be(20u16)
+            out.push_byte(pack_bits1(m.active))
+        },
+        .FlowOk(m) => {
+            out.push_u16_be(21u16)
+            out.push_byte(pack_bits1(m.active))
+        },
+        .Close(m) => {
+            out.push_u16_be(40u16)
+            out.push_u16_be(m.reply_code)
+            encode_short_string(m.reply_text, mut out)?
+            out.push_u16_be(m.class_id)
+            out.push_u16_be(m.method_id)
+        },
+        .CloseOk => out.push_u16_be(41u16),
+    }
+}
+
+priv fn encode_access_method(ac: AccessMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_ACCESS)
+    match ac {
+        .Request(m) => {
+            out.push_u16_be(10u16)
+            encode_short_string(m.realm, mut out)?
+            out.push_byte(pack_bits5(m.exclusive, m.passive, m.active, m.write, m.read))
+        },
+        .RequestOk(m) => {
+            out.push_u16_be(11u16)
+            out.push_u16_be(m.ticket)
+        },
+    }
+}
+
+priv fn encode_exchange_method(ex: ExchangeMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_EXCHANGE)
+    match ex {
+        .Declare(m) => {
+            out.push_u16_be(10u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.kind, mut out)?
+            out.push_byte(pack_bits5(m.passive, m.durable, m.auto_delete, m.internal, m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .DeclareOk => out.push_u16_be(11u16),
+        .Delete(m) => {
+            out.push_u16_be(20u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.exchange, mut out)?
+            out.push_byte(pack_bits2(m.if_unused, m.nowait))
+        },
+        .DeleteOk => out.push_u16_be(21u16),
+        .Bind(m) => {
+            out.push_u16_be(30u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.destination, mut out)?
+            encode_short_string(m.source, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            out.push_byte(pack_bits1(m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .BindOk => out.push_u16_be(31u16),
+        .Unbind(m) => {
+            out.push_u16_be(40u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.destination, mut out)?
+            encode_short_string(m.source, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            out.push_byte(pack_bits1(m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .UnbindOk => out.push_u16_be(51u16),
+    }
+}
+
+priv fn encode_queue_method(q: QueueMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_QUEUE)
+    match q {
+        .Declare(m) => {
+            out.push_u16_be(10u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            out.push_byte(pack_bits5(m.passive, m.durable, m.exclusive, m.auto_delete, m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .DeclareOk(m) => {
+            out.push_u16_be(11u16)
+            encode_short_string(m.queue, mut out)?
+            out.push_u32_be(m.message_count)
+            out.push_u32_be(m.consumer_count)
+        },
+        .Bind(m) => {
+            out.push_u16_be(20u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            out.push_byte(pack_bits1(m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .BindOk => out.push_u16_be(21u16),
+        .Purge(m) => {
+            out.push_u16_be(30u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            out.push_byte(pack_bits1(m.nowait))
+        },
+        .PurgeOk(m) => {
+            out.push_u16_be(31u16)
+            out.push_u32_be(m.message_count)
+        },
+        .Delete(m) => {
+            out.push_u16_be(40u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            out.push_byte(pack_bits3(m.if_unused, m.if_empty, m.nowait))
+        },
+        .DeleteOk(m) => {
+            out.push_u16_be(41u16)
+            out.push_u32_be(m.message_count)
+        },
+        .Unbind(m) => {
+            out.push_u16_be(50u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            encode_field_table(m.arguments, mut out)?
+        },
+        .UnbindOk => out.push_u16_be(51u16),
+    }
+}
+
+priv fn encode_basic_method(b: BasicMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(CLASS_BASIC)
+    match b {
+        .Qos(m) => {
+            out.push_u16_be(10u16)
+            out.push_u32_be(m.prefetch_size)
+            out.push_u16_be(m.prefetch_count)
+            out.push_byte(pack_bits1(m.global))
+        },
+        .QosOk => out.push_u16_be(11u16),
+        .Consume(m) => {
+            out.push_u16_be(20u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            encode_short_string(m.consumer_tag, mut out)?
+            out.push_byte(pack_bits4(m.no_local, m.no_ack, m.exclusive, m.nowait))
+            encode_field_table(m.arguments, mut out)?
+        },
+        .ConsumeOk(m) => {
+            out.push_u16_be(21u16)
+            encode_short_string(m.consumer_tag, mut out)?
+        },
+        .Cancel(m) => {
+            out.push_u16_be(30u16)
+            encode_short_string(m.consumer_tag, mut out)?
+            out.push_byte(pack_bits1(m.nowait))
+        },
+        .CancelOk(m) => {
+            out.push_u16_be(31u16)
+            encode_short_string(m.consumer_tag, mut out)?
+        },
+        .Publish(m) => {
+            out.push_u16_be(40u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            out.push_byte(pack_bits2(m.mandatory, m.immediate))
+        },
+        .Return(m) => {
+            out.push_u16_be(50u16)
+            out.push_u16_be(m.reply_code)
+            encode_short_string(m.reply_text, mut out)?
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+        },
+        .Deliver(m) => {
+            out.push_u16_be(60u16)
+            encode_short_string(m.consumer_tag, mut out)?
+            out.push_u64_be(m.delivery_tag)
+            out.push_byte(pack_bits1(m.redelivered))
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+        },
+        .Get(m) => {
+            out.push_u16_be(70u16)
+            out.push_u16_be(m.ticket)
+            encode_short_string(m.queue, mut out)?
+            out.push_byte(pack_bits1(m.no_ack))
+        },
+        .GetOk(m) => {
+            out.push_u16_be(71u16)
+            out.push_u64_be(m.delivery_tag)
+            out.push_byte(pack_bits1(m.redelivered))
+            encode_short_string(m.exchange, mut out)?
+            encode_short_string(m.routing_key, mut out)?
+            out.push_u32_be(m.message_count)
+        },
+        .GetEmpty(m) => {
+            out.push_u16_be(72u16)
+            encode_short_string(m.cluster_id, mut out)?
+        },
+        .Ack(m) => {
+            out.push_u16_be(80u16)
+            out.push_u64_be(m.delivery_tag)
+            out.push_byte(pack_bits1(m.multiple))
+        },
+        .Reject(m) => {
+            out.push_u16_be(90u16)
+            out.push_u64_be(m.delivery_tag)
+            out.push_byte(pack_bits1(m.requeue))
+        },
+        .RecoverAsync(m) => {
+            out.push_u16_be(100u16)
+            out.push_byte(pack_bits1(m.requeue))
+        },
+        .Recover(m) => {
+            out.push_u16_be(110u16)
+            out.push_byte(pack_bits1(m.requeue))
+        },
+        .RecoverOk => out.push_u16_be(111u16),
+        .Nack(m) => {
+            out.push_u16_be(120u16)
+            out.push_u64_be(m.delivery_tag)
+            out.push_byte(pack_bits2(m.multiple, m.requeue))
+        },
+    }
+}
+
+priv fn encode_confirm_method(cf: ConfirmMethod, mut out: std.bytes.Bytes) {
+    out.push_u16_be(CLASS_CONFIRM)
+    match cf {
+        .Select(m) => {
+            out.push_u16_be(10u16)
+            out.push_byte(pack_bits1(m.nowait))
+        },
+        .SelectOk => out.push_u16_be(11u16),
+    }
+}
+
+priv fn encode_tx_method(t: TxMethod, mut out: std.bytes.Bytes) {
+    out.push_u16_be(CLASS_TX)
+    match t {
+        .Select => out.push_u16_be(10u16),
+        .SelectOk => out.push_u16_be(11u16),
+        .Commit => out.push_u16_be(20u16),
+        .CommitOk => out.push_u16_be(21u16),
+        .Rollback => out.push_u16_be(30u16),
+        .RollbackOk => out.push_u16_be(31u16),
+    }
+}
+
+/// Encode an `AmqpMethod` payload (`class_id: u16`, `method_id: u16`, arguments) into `out`.
+pub fn encode_method(m: AmqpMethod, mut out: std.bytes.Bytes) fails { AmqpError } {
+    match m {
+        .Connection(cm) => encode_connection_method(cm, mut out)?,
+        .Channel(ch) => encode_channel_method(ch, mut out)?,
+        .Access(ac) => encode_access_method(ac, mut out)?,
+        .Exchange(ex) => encode_exchange_method(ex, mut out)?,
+        .Queue(q) => encode_queue_method(q, mut out)?,
+        .Basic(b) => encode_basic_method(b, mut out)?,
+        .Confirm(cf) => encode_confirm_method(cf, mut out),
+        .Tx(t) => encode_tx_method(t, mut out),
+    }
+}

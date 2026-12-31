@@ -1,0 +1,272 @@
+/// AMQP 0-9-1 Content Header and `BasicProperties` (all 14 standard property flags).
+namespace amqp_wire
+
+/// Standard AMQP 0-9-1 Basic content properties (14 optional fields controlled by a 16-bit bitmask).
+@derive(Eq)
+pub struct BasicProperties {
+    /// Bit 15 (`0x8000`): MIME content type (e.g. `"application/json"`).
+    pub content_type: Option<str>
+    /// Bit 14 (`0x4000`): MIME content encoding (e.g. `"gzip"`).
+    pub content_encoding: Option<str>
+    /// Bit 13 (`0x2000`): Message headers `FieldTable` (including RabbitMQ `x-death`, etc.).
+    pub headers: Option<FieldTable>
+    /// Bit 12 (`0x1000`): Non-persistent (`1`) or persistent (`2`).
+    pub delivery_mode: Option<u8>
+    /// Bit 11 (`0x0800`): Message priority (`0..=9`).
+    pub priority: Option<u8>
+    /// Bit 10 (`0x0400`): Application correlation identifier.
+    pub correlation_id: Option<str>
+    /// Bit 9 (`0x0200`): Address to reply to.
+    pub reply_to: Option<str>
+    /// Bit 8 (`0x0100`): Message expiration specification.
+    pub expiration: Option<str>
+    /// Bit 7 (`0x0080`): Application message identifier.
+    pub message_id: Option<str>
+    /// Bit 6 (`0x0040`): POSIX message timestamp (seconds since Unix epoch).
+    pub timestamp: Option<u64>
+    /// Bit 5 (`0x0020`): Message type name (AMQP `type` property).
+    pub kind: Option<str>
+    /// Bit 4 (`0x0010`): Creating user ID.
+    pub user_id: Option<str>
+    /// Bit 3 (`0x0008`): Creating application ID.
+    pub app_id: Option<str>
+    /// Bit 2 (`0x0004`): Reserved cluster ID (deprecated in AMQP 0-9-1).
+    pub cluster_id: Option<str>
+}
+
+/// Construct an empty `BasicProperties` with all 14 optional fields set to `.None`.
+pub fn BasicProperties.empty() -> BasicProperties {
+    BasicProperties {
+        content_type: .None,
+        content_encoding: .None,
+        headers: .None,
+        delivery_mode: .None,
+        priority: .None,
+        correlation_id: .None,
+        reply_to: .None,
+        expiration: .None,
+        message_id: .None,
+        timestamp: .None,
+        kind: .None,
+        user_id: .None,
+        app_id: .None,
+        cluster_id: .None,
+    }
+}
+
+/// Compute the 16-bit AMQP property flags bitmask for `props`.
+@inline
+pub fn BasicProperties.bitmask(props: BasicProperties) -> u16 {
+    let m: u16 = 0u16
+    if props.content_type.is_some() { m = m | 0x8000u16 }
+    if props.content_encoding.is_some() { m = m | 0x4000u16 }
+    if props.headers.is_some() { m = m | 0x2000u16 }
+    if props.delivery_mode.is_some() { m = m | 0x1000u16 }
+    if props.priority.is_some() { m = m | 0x0800u16 }
+    if props.correlation_id.is_some() { m = m | 0x0400u16 }
+    if props.reply_to.is_some() { m = m | 0x0200u16 }
+    if props.expiration.is_some() { m = m | 0x0100u16 }
+    if props.message_id.is_some() { m = m | 0x0080u16 }
+    if props.timestamp.is_some() { m = m | 0x0040u16 }
+    if props.kind.is_some() { m = m | 0x0020u16 }
+    if props.user_id.is_some() { m = m | 0x0010u16 }
+    if props.app_id.is_some() { m = m | 0x0008u16 }
+    if props.cluster_id.is_some() { m = m | 0x0004u16 }
+    m
+}
+
+/// Decode `BasicProperties` from `r` (handles empty fast-path and AMQP 0-9-1 continuation words).
+pub fn decode_basic_properties(mut r: Reader) -> BasicProperties fails { AmqpError } {
+    let flags: u16 = r.read_u16_be()?
+    if flags == 0u16 {
+        return BasicProperties.empty()
+    }
+    // Skip any extended property-flags continuation words (bit 0 == 1) per AMQP 0-9-1 §4.2.6.1
+    if (flags & 1u16) != 0u16 {
+        let cont: u16 = flags
+        while (cont & 1u16) != 0u16 {
+            cont = r.read_u16_be()?
+        }
+    }
+    let content_type: Option<str> = if (flags & 0x8000u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let content_encoding: Option<str> = if (flags & 0x4000u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let headers: Option<FieldTable> = if (flags & 0x2000u16) != 0u16 {
+        .Some(r.read_field_table()?)
+    } else {
+        .None
+    }
+    let delivery_mode: Option<u8> = if (flags & 0x1000u16) != 0u16 {
+        .Some(r.read_u8()?)
+    } else {
+        .None
+    }
+    let priority: Option<u8> = if (flags & 0x0800u16) != 0u16 {
+        .Some(r.read_u8()?)
+    } else {
+        .None
+    }
+    let correlation_id: Option<str> = if (flags & 0x0400u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let reply_to: Option<str> = if (flags & 0x0200u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let expiration: Option<str> = if (flags & 0x0100u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let message_id: Option<str> = if (flags & 0x0080u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let timestamp: Option<u64> = if (flags & 0x0040u16) != 0u16 {
+        .Some(r.read_u64_be()?)
+    } else {
+        .None
+    }
+    let kind: Option<str> = if (flags & 0x0020u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let user_id: Option<str> = if (flags & 0x0010u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let app_id: Option<str> = if (flags & 0x0008u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    let cluster_id: Option<str> = if (flags & 0x0004u16) != 0u16 {
+        .Some(r.read_short_string()?)
+    } else {
+        .None
+    }
+    BasicProperties {
+        content_type,
+        content_encoding,
+        headers,
+        delivery_mode,
+        priority,
+        correlation_id,
+        reply_to,
+        expiration,
+        message_id,
+        timestamp,
+        kind,
+        user_id,
+        app_id,
+        cluster_id,
+    }
+}
+
+/// Encode `BasicProperties` directly into `out`.
+pub fn encode_basic_properties(props: BasicProperties, mut out: std.bytes.Bytes) fails { AmqpError } {
+    let flags: u16 = props.bitmask()
+    out.push_u16_be(flags)
+    if flags == 0u16 {
+        return
+    }
+    if props.content_type is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.content_encoding is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.headers is .Some(v) {
+        encode_field_table(v, mut out)?
+    }
+    if props.delivery_mode is .Some(v) {
+        out.push_byte(v)
+    }
+    if props.priority is .Some(v) {
+        out.push_byte(v)
+    }
+    if props.correlation_id is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.reply_to is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.expiration is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.message_id is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.timestamp is .Some(v) {
+        out.push_u64_be(v)
+    }
+    if props.kind is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.user_id is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.app_id is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+    if props.cluster_id is .Some(v) {
+        encode_short_string(v, mut out)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ContentHeader (Frame type 2 payload)
+// ---------------------------------------------------------------------------
+
+/// Payload of an AMQP 0-9-1 Content Header frame (`type = 2`).
+@derive(Eq)
+pub struct ContentHeader {
+    /// Content class ID (`60` for `Basic`).
+    pub class_id: u16
+    /// Legacy weight field (`0` per AMQP 0-9-1).
+    pub weight: u16
+    /// Total byte length of the message body across subsequent Body frames.
+    pub body_size: u64
+    /// Basic content properties.
+    pub properties: BasicProperties
+}
+
+/// Construct a `ContentHeader` for class `Basic` (`60`) with `weight = 0`.
+pub fn ContentHeader.basic(body_size: u64, move properties: BasicProperties) -> ContentHeader {
+    ContentHeader {
+        class_id: CLASS_BASIC,
+        weight: 0u16,
+        body_size,
+        properties,
+    }
+}
+
+/// Decode a `ContentHeader` payload (`class_id: u16`, `weight: u16`, `body_size: u64`, `BasicProperties`).
+pub fn decode_content_header(mut r: Reader) -> ContentHeader fails { AmqpError } {
+    let class_id: u16 = r.read_u16_be()?
+    let weight: u16 = r.read_u16_be()?
+    let body_size: u64 = r.read_u64_be()?
+    let properties: BasicProperties = decode_basic_properties(mut r)?
+    ContentHeader { class_id, weight, body_size, properties }
+}
+
+/// Encode a `ContentHeader` payload directly into `out` (always writes `weight = 0` per spec).
+pub fn encode_content_header(h: ContentHeader, mut out: std.bytes.Bytes) fails { AmqpError } {
+    out.push_u16_be(h.class_id)
+    out.push_u16_be(0u16)
+    out.push_u64_be(h.body_size)
+    encode_basic_properties(h.properties, mut out)?
+}
