@@ -1,0 +1,28 @@
+# amqp-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O AMQP 0-9-1 (RabbitMQ) wire codec: streaming framing, all 8 classes / 66 methods, 18 FieldTable value tags, BasicProperties & AMQP URI parser
+
+- Version: v0.1.0
+- Package name: amqp_wire
+- Install: `blood pkg add github:Blood-Libs/amqp-wire@v0.1.0 --name amqp_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/amqp-wire
+- Docs: https://blood-libs.github.io/amqp-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.406 ms vs Rust 0.584 ms (1.44x Rust/Blood)
+- WASM32: Blood 0.571 ms vs Rust 0.933 ms
+- Native ELF: Blood 252.9 KiB vs Rust 457.7 KiB (-45%)
+- Peak RSS: Blood 2144 KiB vs Rust 2432 KiB (-12%)
+
+## Modules (7 source files, 5221 LOC, 35 pub fn)
+- `codec.blood` (446 LOC, 12 pub fn, 1 pub types)
+- `error.blood` (196 LOC, 0 pub fn, 4 pub types)
+- `frame.blood` (392 LOC, 8 pub fn, 6 pub types)
+- `methods.blood` (1440 LOC, 2 pub fn, 56 pub types)
+- `properties.blood` (272 LOC, 4 pub fn, 2 pub types)
+- `types.blood` (606 LOC, 6 pub fn, 35 pub types)
+- `uri.blood` (716 LOC, 3 pub fn, 5 pub types)
